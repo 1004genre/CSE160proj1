@@ -6,6 +6,8 @@
 enum{
     // Each record owns its connection state; multiple records may coexist per node.
     MAX_NUM_OF_SOCKETS = 10,
+    // A listener may track two handshakes or completed accepts at a time.
+    LISTEN_BACKLOG = 2,
     ROOT_SOCKET_ADDR = 255,
     ROOT_SOCKET_PORT = 255,
     SOCKET_BUFFER_SIZE = 128,
@@ -43,12 +45,12 @@ typedef struct socket_store_t{
     bool allocated;
     bool accepted;
     enum socket_state state;
+    socket_t listenerFd;
     uint16_t localAddr;
     socket_port_t localPort;
     uint16_t remoteAddr;
     socket_port_t remotePort;
     uint16_t remoteInitialSequence;
-    socket_t pendingChild;
     uint8_t sendBuff[SOCKET_BUFFER_SIZE];
     // Buffer holds outstanding prefix plus unsent suffix; totals track accepted/ACKed.
     uint16_t sendLength;

@@ -209,7 +209,7 @@ implementation {
             memset(&sockets[fd], 0, sizeof(socket_store_t));
             sockets[fd].allocated = TRUE;
             sockets[fd].state = CLOSED;
-            sockets[fd].pendingChild = SOCKET_NONE;
+            sockets[fd].listenerFd = SOCKET_NONE;
             sockets[fd].senderWindow = TCP_SENDER_WINDOW_SIZE;
             sockets[fd].congestionWindow = TCP_CONGESTION_INITIAL_WINDOW;
             sockets[fd].slowStartThreshold = TCP_CONGESTION_INITIAL_THRESHOLD;
@@ -220,13 +220,7 @@ implementation {
    }
 
    void clearSocket(socket_t fd) {
-      uint8_t i;
       enum socket_state previous = sockets[fd].state;
-      for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
-         if (sockets[i].allocated && sockets[i].pendingChild == fd) {
-            sockets[i].pendingChild = SOCKET_NONE;
-         }
-      }
       if (previous == LAST_ACK) {
          dbg(TRANSPORT_CHANNEL,
              "Node %d closes and releases its connection\n", TOS_NODE_ID);
@@ -277,6 +271,21 @@ implementation {
          }
       }
       return SOCKET_NONE;
+   }
+
+   // Count handshakes and completed connections that are not yet accepted.
+   uint8_t pendingAcceptCount(socket_t listener) {
+      socket_t fd;
+      uint8_t count = 0;
+      for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
+         if (sockets[fd].allocated && sockets[fd].listenerFd == listener &&
+             !sockets[fd].accepted &&
+             (sockets[fd].state == SYN_RCVD ||
+              sockets[fd].state == ESTABLISHED)) {
+            count++;
+         }
+      }
+      return count;
    }
 
    uint8_t receiveWindow(socket_store_t *connection) {
@@ -815,7 +824,6 @@ implementation {
    command error_t Transport.listen(socket_t fd) {
       if (!validSocket(fd) || sockets[fd].state != CLOSED ||
           sockets[fd].localPort == 0) return FAIL;
-      sockets[fd].pendingChild = SOCKET_NONE;
       setState(fd, LISTEN);
       logConnection(fd, "LISTEN");
       return SUCCESS;
@@ -826,13 +834,16 @@ implementation {
       if (!validSocket(fd) || sockets[fd].state != LISTEN) {
          return SOCKET_NONE;
       }
-      child = sockets[fd].pendingChild;
-      if (!validSocket(child) || sockets[child].state != ESTABLISHED) {
-         return SOCKET_NONE;
+      for (child = 0; child < MAX_NUM_OF_SOCKETS; child++) {
+         if (sockets[child].allocated &&
+             sockets[child].listenerFd == fd &&
+             sockets[child].state == ESTABLISHED &&
+             !sockets[child].accepted) {
+            sockets[child].accepted = TRUE;
+            return child;
+         }
       }
-      sockets[fd].pendingChild = SOCKET_NONE;
-      sockets[child].accepted = TRUE;
-      return child;
+      return SOCKET_NONE;
    }
 
    command error_t Transport.connect(socket_t fd, socket_addr_t *addr) {
@@ -980,14 +991,13 @@ implementation {
                 TOS_NODE_ID, package->src, segment->srcPort);
             return FAIL;
          }
-         if (sockets[listener].pendingChild != SOCKET_NONE) {
+         if (pendingAcceptCount(listener) >= LISTEN_BACKLOG) {
             dbg(PROJECT3_TGEN_CHANNEL,
-                "t=%s node=%d conn=unknown %d:%d->%d:%d event=SYN_REJECT state=LISTEN reason=accept-slot-busy\n",
+                "t=%s node=%d conn=unknown %d:%d->%d:%d event=SYN_REJECT state=LISTEN reason=backlog-full\n",
                 sim_time_string(), TOS_NODE_ID, package->src,
                 segment->srcPort, package->dest, segment->destPort);
             dbg(TRANSPORT_CHANNEL,
-                "Node %d TCP refused SYN: listener accept slot is occupied\n",
-                TOS_NODE_ID);
+                "Node %d TCP refused SYN: listener backlog is full\n", TOS_NODE_ID);
             return FAIL;
          }
 
@@ -1006,6 +1016,7 @@ implementation {
          sockets[fd].localPort = segment->destPort;
          sockets[fd].remoteAddr = package->src;
          sockets[fd].remotePort = segment->srcPort;
+         sockets[fd].listenerFd = listener;
          logConnection(fd, "CONN_ALLOC");
          logCongestion(fd, "CONGESTION_INIT");
          sockets[fd].sendNext = TCP_INITIAL_SEQUENCE + 1;
@@ -1013,7 +1024,6 @@ implementation {
          sockets[fd].peerWindow = segment->window;
          sockets[fd].rcvNext = segment->seq + 1;
          sockets[fd].remoteInitialSequence = segment->seq;
-         sockets[listener].pendingChild = fd;
          setState(fd, SYN_RCVD);
          logWireSegment(fd, "SYN_RX", segment->seq, segment->ack, 0,
                         segment->window, SUCCESS);
