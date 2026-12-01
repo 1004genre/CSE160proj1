@@ -949,8 +949,16 @@ implementation {
    }
 
    command socket_result_t Transport.close(socket_t fd) {
+      socket_t child;
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (sockets[fd].state == LISTEN) {
+         for (child = 0; child < MAX_NUM_OF_SOCKETS; child++) {
+            if (child != fd && sockets[child].allocated &&
+                sockets[child].listenerFd == fd &&
+                !sockets[child].accepted) {
+               clearSocket(child);
+            }
+         }
          clearSocket(fd);
          return SOCKET_OK;
       }

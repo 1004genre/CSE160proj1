@@ -40,3 +40,17 @@ move data. They return `SOCKET_WOULD_BLOCK` when they cannot make progress;
 For positive capacities, a zero result from `read()` means EOF. A zero-length
 read or write returns zero without implying EOF. A read from an open connection
 with no data returns `SOCKET_WOULD_BLOCK`.
+
+## Closing sockets
+
+Closing a connected socket stops new writes and asks the transport to send all
+accepted data before its FIN. The application can keep reading buffered input
+while close completes. `connectionClosed` reports graceful completion; the
+descriptor stays valid during that callback and is released immediately after
+it returns. If transport retries fail, `connectionFailed` is reported and the
+descriptor is released after that callback. `release()` drops a descriptor at
+once.
+
+Closing a listener invalidates it when `close()` returns. It clears incoming
+connections that were not accepted. Already accepted connections keep their
+own records and continue independently.
