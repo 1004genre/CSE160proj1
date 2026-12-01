@@ -18,6 +18,7 @@ class TestSim:
     CMD_TEST_CONSUMER_PAUSE = 11
     CMD_TEST_CONSUMER_RESUME = 12
     CMD_TEST_TRANSPORT_DROP = 13
+    CMD_ECHO_SERVER = 14
     TEST_DROP_ANY_DATA = 254
     TEST_DROP_SEQUENCE = 0
     TEST_DROP_ACKNOWLEDGMENT = 1
@@ -145,6 +146,12 @@ class TestSim:
             raise ValueError('TCP listen port must be between 1 and 255')
         payload = self._encode16(serverAddress) + chr(listenPort)
         self.sendCMD(self.CMD_TEST_SERVER, serverAddress, payload)
+
+    def echoServer(self, serverAddress, listenPort):
+        if not 1 <= listenPort <= 255:
+            raise ValueError('Echo listen port must be between 1 and 255')
+        payload = self._encode16(serverAddress) + chr(listenPort)
+        self.sendCMD(self.CMD_ECHO_SERVER, serverAddress, payload)
 
     def testClient(self, clientAddress, serverAddress, sourcePort,
                    destinationPort, transferBytes):

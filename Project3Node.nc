@@ -41,15 +41,23 @@ implementation {
       bool dropNextWindowUpdate;
       bool closeRequested;
       bool closeStarted;
+      bool echoMode;
+      bool echoNewlineSeen;
       uint16_t localAddress;
       uint16_t remoteAddress;
+      uint16_t echoSourceAddress;
       uint8_t localPort;
       uint8_t remotePort;
+      uint8_t echoSourcePort;
       uint16_t requestedBytes;
       uint16_t acceptedBytes;
       uint16_t acknowledgedBytes;
       uint16_t consumedBytes;
       uint16_t mismatches;
+      uint16_t echoSentBytes;
+      uint8_t echoPendingLength;
+      uint8_t echoPendingOffset;
+      uint8_t echoPending[PROJECT4_ECHO_CHUNK_SIZE];
       uint8_t pauseTicks;
    } test_connection_t;
 
@@ -69,6 +77,7 @@ implementation {
 
    uint16_t nextSequenceNumber = 0;
    socket_t serverSocket = SOCKET_NONE;
+   bool serverEchoMode = FALSE;
    test_connection_t testConnections[MAX_NUM_OF_SOCKETS];
    test_drop_rule_t testDropRule;
 
@@ -253,6 +262,62 @@ implementation {
       }
    }
 
+   void logEchoInput(socket_t fd, const uint8_t *data, uint8_t length,
+                     uint16_t startOffset) {
+      test_connection_t *record = testConnection(fd);
+      uint8_t i;
+      if (record == NULL) return;
+      for (i = 0; i < length; i++) {
+         if (data[i] == 10) {
+            if (record->echoNewlineSeen ||
+                startOffset + i != PROJECT4_ECHO_MESSAGE_LENGTH - 1) {
+               record->mismatches++;
+            }
+            record->echoNewlineSeen = TRUE;
+         } else if (record->echoNewlineSeen) {
+            record->mismatches++;
+         }
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d RX byte=%c\n",
+             sim_time_string(), TOS_NODE_ID, fd,
+             record->localAddress, record->localPort,
+             record->remoteAddress, record->remotePort, data[i]);
+      }
+   }
+
+   void serviceEchoServer(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      int16_t result;
+      int16_t amount;
+      uint16_t oldCount;
+      if (record == NULL || record->isClient || !record->echoMode ||
+          !record->established) return;
+
+      if (record->echoPendingOffset < record->echoPendingLength) {
+         result = call Transport.write(
+            fd, &record->echoPending[record->echoPendingOffset],
+            record->echoPendingLength - record->echoPendingOffset);
+         if (result > 0) {
+            record->echoPendingOffset += result;
+            record->echoSentBytes += result;
+            logTestProgress(fd, "ECHO_WRITE");
+         }
+         if (record->echoPendingOffset < record->echoPendingLength) return;
+         record->echoPendingOffset = 0;
+         record->echoPendingLength = 0;
+      }
+
+      amount = call Transport.read(fd, record->echoPending,
+                                   PROJECT4_ECHO_CHUNK_SIZE);
+      if (amount <= 0) return;
+      oldCount = record->consumedBytes;
+      record->consumedBytes += amount;
+      record->echoPendingLength = amount;
+      record->echoPendingOffset = 0;
+      logEchoInput(fd, record->echoPending, amount, oldCount);
+      logTestProgress(fd, "ECHO_READ");
+   }
+
    event void Boot.booted() {
       call AMControl.start();
       call NeighborDiscovery.start();
@@ -271,7 +336,12 @@ implementation {
       socket_t fd;
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *record = testConnection(fd);
-         if (record == NULL || record->isClient) continue;
+         if (record == NULL) continue;
+         if (record->echoMode && !record->isClient) {
+            serviceEchoServer(fd);
+            continue;
+         }
+         if (record->isClient) continue;
          if (record->consumerPaused && record->autoPause &&
              record->pauseTicks > 0) {
             record->pauseTicks--;
@@ -401,9 +471,45 @@ implementation {
          return;
       }
       serverSocket = fd;
+      serverEchoMode = FALSE;
       dbg(TRANSPORT_CHANNEL,
           "Node %d TCP test server listening on port %d\n",
           TOS_NODE_ID, listenPort);
+   }
+
+   event void CommandHandler.setEchoServer(uint16_t address,
+                                            uint8_t listenPort) {
+      socket_addr_t local;
+      socket_t fd;
+      if (address != TOS_NODE_ID || listenPort == 0 ||
+          serverSocket != SOCKET_NONE) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_SERVER_ERROR reason=invalid-address-or-in-use\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      fd = call Transport.socket();
+      if (fd == SOCKET_NO_RESOURCES) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_SERVER_ERROR reason=no-resources\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      local.addr = address;
+      local.port = listenPort;
+      if (call Transport.bind(fd, &local) != SOCKET_OK ||
+          call Transport.listen(fd) != SOCKET_OK) {
+         call Transport.release(fd);
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_SERVER_ERROR reason=bind-or-listen-failed\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      serverSocket = fd;
+      serverEchoMode = TRUE;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d event=ECHO_LISTEN local=%d:%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, address, listenPort);
    }
 
    event void CommandHandler.setTestClient(uint16_t clientAddress,
@@ -574,11 +680,19 @@ implementation {
          testConnections[accepted].remoteAddress = remote.addr;
          testConnections[accepted].localPort = local.port;
          testConnections[accepted].remotePort = remote.port;
-         testConnections[accepted].consumerPaused = TRUE;
-         // The built-in pause keeps the flow-control demo deterministic.
-         testConnections[accepted].autoPause = TRUE;
-         testConnections[accepted].pauseTicks =
-            TCP_CONSUMER_PAUSE_MS / TCP_CONSUMER_INTERVAL_MS;
+         testConnections[accepted].echoMode = serverEchoMode;
+         if (serverEchoMode) {
+            testConnections[accepted].requestedBytes =
+               PROJECT4_ECHO_MESSAGE_LENGTH;
+            testConnections[accepted].echoSourceAddress = remote.addr;
+            testConnections[accepted].echoSourcePort = remote.port;
+         } else {
+            testConnections[accepted].consumerPaused = TRUE;
+            // The built-in pause keeps the flow-control demo deterministic.
+            testConnections[accepted].autoPause = TRUE;
+            testConnections[accepted].pauseTicks =
+               TCP_CONSUMER_PAUSE_MS / TCP_CONSUMER_INTERVAL_MS;
+         }
          logTestProgress(accepted, "CONN_ACCEPT");
          dbg(TRANSPORT_CHANNEL,
              "Node %d TCP server accepted connection fd %d\n",
@@ -591,6 +705,10 @@ implementation {
 
    event void Transport.sendReady(socket_t fd) {
       test_connection_t *record = testConnection(fd);
+      if (record != NULL && record->echoMode && !record->isClient) {
+         serviceEchoServer(fd);
+         return;
+      }
       if (record != NULL && record->isClient) {
          record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
          queueClientData(fd);
@@ -601,6 +719,10 @@ implementation {
    event void Transport.dataReceived(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       if (record == NULL || record->isClient) return;
+      if (record->echoMode) {
+         serviceEchoServer(fd);
+         return;
+      }
       // Packet reception only notifies; the independent timer drives application reads.
       dbg(TRANSPORT_CHANNEL,
           "Node %d TCP data buffered on fd %d; timer-driven consumer will read it\n",
@@ -611,6 +733,20 @@ implementation {
       test_connection_t *record = testConnection(fd);
       if (record == NULL) return;
       if (!record->isClient) {
+         if (record->echoMode) {
+            bool success = record->consumedBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->echoSentBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->echoNewlineSeen && record->mismatches == 0;
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_SERVER_SUMMARY received=%d echoed=%d result=%s\n",
+                sim_time_string(), TOS_NODE_ID, fd,
+                record->localAddress, record->localPort,
+                record->remoteAddress, record->remotePort,
+                record->consumedBytes, record->echoSentBytes,
+                success ? "OK" : "FAIL");
+         }
          logTestProgress(fd, "APP_CONTENT_RESULT");
          dbg(TRANSPORT_CHANNEL,
              "Node %d TCP server connection %d:%d -> %d:%d closed after %d bytes; mismatches %d\n",
@@ -651,9 +787,18 @@ implementation {
              TOS_NODE_ID, record->acceptedBytes, record->acknowledgedBytes,
              record->requestedBytes);
       } else if (record != NULL) {
-         dbg(TRANSPORT_CHANNEL,
-             "Node %d TCP server consumer ended after %d bytes; mismatches %d\n",
-             TOS_NODE_ID, record->consumedBytes, record->mismatches);
+         if (record->echoMode) {
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_SERVER_SUMMARY received=%d echoed=%d result=FAIL\n",
+                sim_time_string(), TOS_NODE_ID, fd,
+                record->localAddress, record->localPort,
+                record->remoteAddress, record->remotePort,
+                record->consumedBytes, record->echoSentBytes);
+         } else {
+            dbg(TRANSPORT_CHANNEL,
+                "Node %d TCP server consumer ended after %d bytes; mismatches %d\n",
+                TOS_NODE_ID, record->consumedBytes, record->mismatches);
+         }
       }
       clearTestConnection(fd);
    }
