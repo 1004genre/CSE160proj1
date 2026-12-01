@@ -1,0 +1,67 @@
+#!/usr/bin/env python2
+"""Run two tagged Project 4 text echo connections."""
+import os
+import re
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+sys.path.insert(0, ROOT)
+
+from TestSim import TestSim
+
+
+def read_log(path):
+    with open(path, "r") as source:
+        return source.read()
+
+
+def wait_for(sim, output, path, pattern, seconds, message):
+    matcher = re.compile(pattern)
+    for unused in range(seconds):
+        sim.runTime(1)
+        output.flush()
+        if matcher.search(read_log(path)):
+            return
+    raise RuntimeError("{0}; see {1}".format(message, path))
+
+
+def main():
+    log_dir = os.path.join(ROOT, "logs")
+    if not os.path.isdir(log_dir):
+        os.makedirs(log_dir)
+    log_path = os.path.join(log_dir, "project4-text-echo.log")
+    output = open(log_path, "w")
+    sim = TestSim(1)
+    sim.loadTopo("p3_midreview.topo")
+    sim.loadNoise("no_noise.txt")
+    sim.bootAll()
+    for channel in (sim.COMMAND_CHANNEL, sim.ROUTING_CHANNEL,
+                    sim.PROJECT4_APP_CHANNEL):
+        sim.addChannel(channel, output)
+
+    sim.runTime(30)
+    sim.echoServer(3, 80)
+    sim.runTime(1)
+    sim.echoClient(1, 3, 81, 80)
+    sim.echoClient(2, 3, 82, 80)
+
+    for client, port in ((1, 81), (2, 82)):
+        wait_for(
+            sim, output, log_path,
+            r"node={0} fd=\d+ conn={0}:{1}->3:80 event=ECHO_CLIENT_SUMMARY "
+            r"sent=256 acked=256 echoed=256 mismatches=0 result=OK".format(
+                client, port),
+            70, "client {0}:{1} echo failed".format(client, port))
+        wait_for(
+            sim, output, log_path,
+            r"node=3 fd=\d+ conn=3:80->{0}:{1} event=ECHO_SERVER_SUMMARY "
+            r"received=256 echoed=256 result=OK".format(client, port),
+            70, "server echo failed for {0}:{1}".format(client, port))
+
+    output.close()
+    print "PASS: two clients sent and checked 256-byte text echoes"
+    print "Detailed TOSSIM output: {0}".format(log_path)
+
+
+if __name__ == "__main__":
+    main()

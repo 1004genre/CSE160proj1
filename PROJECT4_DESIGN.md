@@ -67,3 +67,7 @@ Byte 255 is the only newline: ASCII LF (10). No NUL byte is sent.
 The server echoes each read prefix exactly as received. The client checks every
 echo byte against the same construction and succeeds only after all 256 bytes
 match in order.
+
+Run `python tests/project4/text_echo.py` with the Project 3 TOSSIM build to
+start node 3 on port 80 and clients 1 and 2 on source ports 81 and 82. The
+script waits for each endpoint's 256-byte success summary.
