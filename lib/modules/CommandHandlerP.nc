@@ -133,6 +133,13 @@ implementation{
                                                     buff[2]);
                 break;
 
+            case CMD_ECHO_CLIENT:
+                dbg(COMMAND_CHANNEL, "Command Type: Project 4 echo client\n");
+                signal CommandHandler.setEchoClient(
+                    readNetwork16(buff), readNetwork16(&buff[2]),
+                    buff[4], buff[5]);
+                break;
+
             default:
                 dbg(COMMAND_CHANNEL, "CMD_ERROR: \"%d\" does not match any known commands.\n", msg->id);
                 break;

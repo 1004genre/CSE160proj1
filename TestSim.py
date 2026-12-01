@@ -19,6 +19,7 @@ class TestSim:
     CMD_TEST_CONSUMER_RESUME = 12
     CMD_TEST_TRANSPORT_DROP = 13
     CMD_ECHO_SERVER = 14
+    CMD_ECHO_CLIENT = 15
     TEST_DROP_ANY_DATA = 254
     TEST_DROP_SEQUENCE = 0
     TEST_DROP_ACKNOWLEDGMENT = 1
@@ -31,6 +32,7 @@ class TestSim:
     TRANSPORT_CHANNEL = "transport"
     # Test harness subscribes separately to concise Project3TGen events.
     PROJECT3_TGEN_CHANNEL = "Project3TGen"
+    PROJECT4_APP_CHANNEL = "Project4App"
     HASHMAP_CHANNEL = "hashmap"
 
     def __init__(self, seed=1):
@@ -152,6 +154,15 @@ class TestSim:
             raise ValueError('Echo listen port must be between 1 and 255')
         payload = self._encode16(serverAddress) + chr(listenPort)
         self.sendCMD(self.CMD_ECHO_SERVER, serverAddress, payload)
+
+    def echoClient(self, clientAddress, serverAddress, sourcePort,
+                   destinationPort):
+        if not 1 <= sourcePort <= 255 or not 1 <= destinationPort <= 255:
+            raise ValueError('Echo ports must be between 1 and 255')
+        payload = (self._encode16(clientAddress) +
+                   self._encode16(serverAddress) +
+                   chr(sourcePort) + chr(destinationPort))
+        self.sendCMD(self.CMD_ECHO_CLIENT, clientAddress, payload)
 
     def testClient(self, clientAddress, serverAddress, sourcePort,
                    destinationPort, transferBytes):

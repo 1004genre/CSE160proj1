@@ -27,4 +27,6 @@ interface CommandHandler{
    event void setAppServer();
    event void setAppClient();
    event void setEchoServer(uint16_t serverAddress, uint8_t listenPort);
+   event void setEchoClient(uint16_t clientAddress, uint16_t serverAddress,
+                            uint8_t sourcePort, uint8_t destinationPort);
 }
