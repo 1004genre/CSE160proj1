@@ -36,3 +36,7 @@ and would-block. `write()` and `read()` return a positive byte count when they
 move data. They return `SOCKET_WOULD_BLOCK` when they cannot make progress;
 `read()` returns `SOCKET_EOF` after peer close and buffered bytes are drained.
 `socket()` returns `SOCKET_NO_RESOURCES` when the descriptor table is full.
+
+For positive capacities, a zero result from `read()` means EOF. A zero-length
+read or write returns zero without implying EOF. A read from an open connection
+with no data returns `SOCKET_WOULD_BLOCK`.

@@ -51,6 +51,7 @@ enum socket_result_code {
     SOCKET_ERR_NO_RESOURCES = -5,
     SOCKET_ERR_CONNECTION_FAILED = -6,
     SOCKET_WOULD_BLOCK = -7,
+    // For read, zero means EOF only when capacity is positive.
     SOCKET_EOF = 0,
 };
 

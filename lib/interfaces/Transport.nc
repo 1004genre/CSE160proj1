@@ -69,9 +69,10 @@ interface Transport{
     *    uint16_t bufflen: The amount of data that you are trying to
     *       submit.
     * @Side For your project, only client side. This could be both though.
-    * @return a positive byte count, SOCKET_WOULD_BLOCK when no bytes fit,
-    *    or a named error.
-    * Retain the unaccepted suffix and offer it again after buffer space opens.
+    * Copies an accepted prefix into transport storage. Acceptance is not
+    * acknowledgment or delivery. Retry only the unaccepted suffix.
+    * @return a positive byte count, zero for a zero-length write,
+    *    SOCKET_WOULD_BLOCK when no bytes fit, or a named error.
     * Each connection accepts at most TCP_MAX_TRANSFER_BYTES total to avoid seq wrap.
     */
    command int16_t write(socket_t fd, uint8_t *buff, uint16_t bufflen);
@@ -105,9 +106,11 @@ interface Transport{
     *    uint16_t bufflen: the amount of data that can be written to the
     *       buffer.
     * @Side For your project, only server side. This could be both though.
-    * @return a positive byte count, SOCKET_WOULD_BLOCK when no data is ready,
-    *    SOCKET_EOF after peer close, or a named error.
-    * Reads return any available in-order prefix; segment boundaries are not messages.
+    * Returns and consumes any available in-order prefix. Segment boundaries
+    * are not messages. A positive capacity returns SOCKET_EOF only after peer
+    * close and all buffered bytes have been read.
+    * @return a positive byte count, zero for zero capacity or EOF,
+    *    SOCKET_WOULD_BLOCK when the connection is open and empty, or an error.
     */
    command int16_t read(socket_t fd, uint8_t *buff, uint16_t bufflen);
 

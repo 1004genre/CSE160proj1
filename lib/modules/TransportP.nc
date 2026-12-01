@@ -875,9 +875,9 @@ implementation {
 
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (buff == NULL && bufflen > 0) return SOCKET_ERR_INVALID_ADDRESS;
+      if (bufflen == 0) return 0;
       if (sockets[fd].state != ESTABLISHED || sockets[fd].closeRequested)
          return SOCKET_ERR_INVALID_STATE;
-      if (bufflen == 0) return 0;
       if (sockets[fd].sendLength > SOCKET_BUFFER_SIZE ||
           sockets[fd].sendTotal >= TCP_MAX_TRANSFER_BYTES)
          return SOCKET_ERR_INVALID_STATE;
@@ -904,6 +904,7 @@ implementation {
       uint16_t amount;
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (buff == NULL && bufflen > 0) return SOCKET_ERR_INVALID_ADDRESS;
+      if (bufflen == 0) return 0;
       if (sockets[fd].state != ESTABLISHED &&
           sockets[fd].state != FIN_WAIT_1 &&
           sockets[fd].state != FIN_WAIT_2 &&
@@ -912,7 +913,6 @@ implementation {
          return SOCKET_ERR_INVALID_STATE;
       if (sockets[fd].rcvLength > SOCKET_BUFFER_SIZE)
          return SOCKET_ERR_INVALID_STATE;
-      if (bufflen == 0) return 0;
 
       amount = bufflen < sockets[fd].rcvLength ?
                bufflen : sockets[fd].rcvLength;
