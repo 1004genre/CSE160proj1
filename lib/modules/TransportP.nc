@@ -551,7 +551,7 @@ implementation {
              sockets[fd].sendLength, sockets[fd].sendAcked,
              sockets[fd].rcvTotal);
       }
-      signal Transport.connectionFailed(fd, reason);
+      signal Transport.connectionFailed(fd, SOCKET_ERR_CONNECTION_FAILED);
       clearSocket(fd);
    }
 
@@ -799,60 +799,62 @@ implementation {
       return allocateSocket();
    }
 
-   command error_t Transport.bind(socket_t fd, socket_addr_t *addr) {
+   command socket_result_t Transport.bind(socket_t fd, socket_addr_t *addr) {
       socket_t i;
-      if (!validSocket(fd) || addr == NULL ||
-          sockets[fd].state != CLOSED ||
-          (addr->addr != TOS_NODE_ID) || addr->port == 0) {
-         return FAIL;
-      }
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (sockets[fd].state != CLOSED) return SOCKET_ERR_INVALID_STATE;
+      if (addr == NULL || addr->addr != TOS_NODE_ID || addr->port == 0)
+         return SOCKET_ERR_INVALID_ADDRESS;
 
       for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
          if (i != fd && sockets[i].allocated &&
              sockets[i].localAddr == addr->addr &&
              sockets[i].localPort == addr->port &&
              sockets[i].localPort != 0) {
-            return FAIL;
+            return SOCKET_ERR_ADDRESS_IN_USE;
          }
       }
 
       sockets[fd].localAddr = addr->addr;
       sockets[fd].localPort = addr->port;
-      return SUCCESS;
+      return SOCKET_OK;
    }
 
-   command error_t Transport.listen(socket_t fd) {
-      if (!validSocket(fd) || sockets[fd].state != CLOSED ||
-          sockets[fd].localPort == 0) return FAIL;
+   command socket_result_t Transport.listen(socket_t fd) {
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (sockets[fd].state != CLOSED) return SOCKET_ERR_INVALID_STATE;
+      if (sockets[fd].localPort == 0) return SOCKET_ERR_INVALID_ADDRESS;
       setState(fd, LISTEN);
       logConnection(fd, "LISTEN");
-      return SUCCESS;
+      return SOCKET_OK;
    }
 
-   command socket_t Transport.accept(socket_t fd) {
+   command socket_result_t Transport.accept(socket_t fd,
+                                             socket_t *acceptedFd) {
       socket_t child;
-      if (!validSocket(fd) || sockets[fd].state != LISTEN) {
-         return SOCKET_NONE;
-      }
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (acceptedFd == NULL) return SOCKET_ERR_INVALID_ADDRESS;
+      if (sockets[fd].state != LISTEN) return SOCKET_ERR_INVALID_STATE;
       for (child = 0; child < MAX_NUM_OF_SOCKETS; child++) {
          if (sockets[child].allocated &&
              sockets[child].listenerFd == fd &&
              sockets[child].state == ESTABLISHED &&
              !sockets[child].accepted) {
             sockets[child].accepted = TRUE;
-            return child;
+            *acceptedFd = child;
+            return SOCKET_OK;
          }
       }
-      return SOCKET_NONE;
+      return SOCKET_WOULD_BLOCK;
    }
 
-   command error_t Transport.connect(socket_t fd, socket_addr_t *addr) {
-      if (!validSocket(fd) || addr == NULL ||
-          sockets[fd].state != CLOSED ||
-          sockets[fd].localPort == 0 || addr->addr == TOS_NODE_ID ||
-          addr->port == 0) {
-         return FAIL;
-      }
+   command socket_result_t Transport.connect(socket_t fd,
+                                              socket_addr_t *addr) {
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (sockets[fd].state != CLOSED || sockets[fd].localPort == 0)
+         return SOCKET_ERR_INVALID_STATE;
+      if (addr == NULL || addr->addr == TOS_NODE_ID || addr->port == 0)
+         return SOCKET_ERR_INVALID_ADDRESS;
 
       sockets[fd].remoteAddr = addr->addr;
       sockets[fd].remotePort = addr->port;
@@ -862,21 +864,23 @@ implementation {
       sockets[fd].sendNext = TCP_INITIAL_SEQUENCE + 1;
       setState(fd, SYN_SENT);
       sendSegment(fd, TCP_CODE_SYN, TCP_INITIAL_SEQUENCE, 0, NULL, 0, TRUE);
-      return SUCCESS;
+      return SOCKET_OK;
    }
 
-   command uint16_t Transport.write(socket_t fd, uint8_t *buff,
-                                    uint16_t bufflen) {
+   command int16_t Transport.write(socket_t fd, uint8_t *buff,
+                                   uint16_t bufflen) {
       uint16_t available;
       uint16_t accepted;
       uint16_t transferRemaining;
 
-      if (!validSocket(fd) || buff == NULL ||
-          sockets[fd].state != ESTABLISHED || sockets[fd].closeRequested) {
-         return 0;
-      }
-      if (sockets[fd].sendLength > SOCKET_BUFFER_SIZE) return 0;
-      if (sockets[fd].sendTotal >= TCP_MAX_TRANSFER_BYTES) return 0;
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (buff == NULL && bufflen > 0) return SOCKET_ERR_INVALID_ADDRESS;
+      if (sockets[fd].state != ESTABLISHED || sockets[fd].closeRequested)
+         return SOCKET_ERR_INVALID_STATE;
+      if (bufflen == 0) return 0;
+      if (sockets[fd].sendLength > SOCKET_BUFFER_SIZE ||
+          sockets[fd].sendTotal >= TCP_MAX_TRANSFER_BYTES)
+         return SOCKET_ERR_INVALID_STATE;
       // Return only the bytes copied into this connection's local send buffer.
       available = SOCKET_BUFFER_SIZE - sockets[fd].sendLength;
       transferRemaining = TCP_MAX_TRANSFER_BYTES - sockets[fd].sendTotal;
@@ -891,14 +895,24 @@ implementation {
          }
          pumpData(fd);
       }
+      if (accepted == 0) return SOCKET_WOULD_BLOCK;
       return accepted;
    }
 
-   command uint16_t Transport.read(socket_t fd, uint8_t *buff,
-                                   uint16_t bufflen) {
+   command int16_t Transport.read(socket_t fd, uint8_t *buff,
+                                  uint16_t bufflen) {
       uint16_t amount;
-      if (!validSocket(fd) || buff == NULL ||
-          sockets[fd].rcvLength > SOCKET_BUFFER_SIZE) return 0;
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (buff == NULL && bufflen > 0) return SOCKET_ERR_INVALID_ADDRESS;
+      if (sockets[fd].state != ESTABLISHED &&
+          sockets[fd].state != FIN_WAIT_1 &&
+          sockets[fd].state != FIN_WAIT_2 &&
+          sockets[fd].state != LAST_ACK &&
+          sockets[fd].state != TIME_WAIT)
+         return SOCKET_ERR_INVALID_STATE;
+      if (sockets[fd].rcvLength > SOCKET_BUFFER_SIZE)
+         return SOCKET_ERR_INVALID_STATE;
+      if (bufflen == 0) return 0;
 
       amount = bufflen < sockets[fd].rcvLength ?
                bufflen : sockets[fd].rcvLength;
@@ -911,6 +925,9 @@ implementation {
          sendAck(fd);
          releaseIfDrained(fd);
       }
+      if (amount == 0) {
+         return sockets[fd].peerFinReceived ? SOCKET_EOF : SOCKET_WOULD_BLOCK;
+      }
       return amount;
    }
 
@@ -919,32 +936,35 @@ implementation {
       return sockets[fd].sendAcked;
    }
 
-   command error_t Transport.endpoints(socket_t fd, socket_addr_t *local,
-                                       socket_addr_t *remote) {
-      if (!validSocket(fd) || local == NULL || remote == NULL) return FAIL;
+   command socket_result_t Transport.endpoints(socket_t fd,
+                                                socket_addr_t *local,
+                                                socket_addr_t *remote) {
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
+      if (local == NULL || remote == NULL) return SOCKET_ERR_INVALID_ADDRESS;
       local->addr = sockets[fd].localAddr;
       local->port = sockets[fd].localPort;
       remote->addr = sockets[fd].remoteAddr;
       remote->port = sockets[fd].remotePort;
-      return SUCCESS;
+      return SOCKET_OK;
    }
 
-   command error_t Transport.close(socket_t fd) {
-      if (!validSocket(fd)) return FAIL;
+   command socket_result_t Transport.close(socket_t fd) {
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (sockets[fd].state == LISTEN) {
          clearSocket(fd);
-         return SUCCESS;
+         return SOCKET_OK;
       }
-      if (sockets[fd].state != ESTABLISHED) return FAIL;
+      if (sockets[fd].state != ESTABLISHED)
+         return SOCKET_ERR_INVALID_STATE;
       sockets[fd].closeRequested = TRUE;
       pumpData(fd);
-      return SUCCESS;
+      return SOCKET_OK;
    }
 
-   command error_t Transport.release(socket_t fd) {
-      if (!validSocket(fd)) return FAIL;
+   command socket_result_t Transport.release(socket_t fd) {
+      if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       clearSocket(fd);
-      return SUCCESS;
+      return SOCKET_OK;
    }
 
    command error_t Transport.receive(pack *package) {

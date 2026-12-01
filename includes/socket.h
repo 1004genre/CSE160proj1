@@ -12,6 +12,7 @@ enum{
     ROOT_SOCKET_PORT = 255,
     SOCKET_BUFFER_SIZE = 128,
     SOCKET_NONE = 255,
+    SOCKET_NO_RESOURCES = SOCKET_NONE,
 };
 
 enum socket_state{
@@ -39,6 +40,19 @@ typedef nx_struct socket_addr_t{
 
 // File descripter id. Each id is associated with a socket_store_t
 typedef uint8_t socket_t;
+typedef int16_t socket_result_t;
+
+enum socket_result_code {
+    SOCKET_OK = 0,
+    SOCKET_ERR_INVALID_DESCRIPTOR = -1,
+    SOCKET_ERR_INVALID_STATE = -2,
+    SOCKET_ERR_INVALID_ADDRESS = -3,
+    SOCKET_ERR_ADDRESS_IN_USE = -4,
+    SOCKET_ERR_NO_RESOURCES = -5,
+    SOCKET_ERR_CONNECTION_FAILED = -6,
+    SOCKET_WOULD_BLOCK = -7,
+    SOCKET_EOF = 0,
+};
 
 // State for a bounded transport connection or listener.
 typedef struct socket_store_t{

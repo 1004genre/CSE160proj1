@@ -163,7 +163,7 @@ implementation {
           record->acceptedBytes != record->requestedBytes) return;
       record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
       if (record->acknowledgedBytes != record->acceptedBytes) return;
-      if (call Transport.close(fd) == SUCCESS) {
+      if (call Transport.close(fd) == SOCKET_OK) {
          record->closeStarted = TRUE;
          logTestProgress(fd, "CLIENT_FIN_REQUEST");
          dbg(TRANSPORT_CHANNEL,
@@ -181,7 +181,7 @@ implementation {
       uint8_t data[SOCKET_BUFFER_SIZE];
       uint16_t remaining;
       uint16_t offered;
-      uint16_t accepted;
+      int16_t accepted;
       uint16_t i;
 
       if (record == NULL || !record->isClient || !record->established ||
@@ -192,6 +192,7 @@ implementation {
          data[i] = (record->acceptedBytes + i) & 0xff;
       }
       accepted = call Transport.write(fd, data, offered);
+      if (accepted <= 0) return;
       // Producer offset advances only by bytes Transport.write accepted locally.
       record->acceptedBytes += accepted;
       record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
@@ -206,17 +207,17 @@ implementation {
    void consumeServerData(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       uint8_t data[SOCKET_BUFFER_SIZE];
-      uint16_t amount;
+      int16_t amount;
       uint16_t i;
 
       if (record == NULL || record->isClient || record->consumerPaused) return;
       amount = call Transport.read(fd, data, sizeof(data));
-      for (i = 0; i < amount; i++) {
+      for (i = 0; amount > 0 && i < amount; i++) {
          if (data[i] != ((record->consumedBytes + i) & 0xff)) {
             record->mismatches++;
          }
       }
-      record->consumedBytes += amount;
+      if (amount > 0) record->consumedBytes += amount;
       if (amount > 0) {
          logTestProgress(fd, record->mismatches == 0 ?
                          "APP_CONTENT_OK" : "APP_CONTENT_MISMATCH");
@@ -367,8 +368,8 @@ implementation {
       }
       local.addr = address;
       local.port = listenPort;
-      if (call Transport.bind(fd, &local) != SUCCESS ||
-          call Transport.listen(fd) != SUCCESS) {
+      if (call Transport.bind(fd, &local) != SOCKET_OK ||
+          call Transport.listen(fd) != SOCKET_OK) {
          call Transport.release(fd);
          dbg(TRANSPORT_CHANNEL,
              "Node %d failed to bind TCP listener port %d\n",
@@ -408,7 +409,7 @@ implementation {
       local.port = sourcePort;
       remote.addr = serverAddress;
       remote.port = destinationPort;
-      if (call Transport.bind(fd, &local) != SUCCESS) {
+      if (call Transport.bind(fd, &local) != SOCKET_OK) {
          call Transport.release(fd);
          dbg(TRANSPORT_CHANNEL,
              "Node %d failed to bind TCP client port %d\n",
@@ -428,7 +429,7 @@ implementation {
       dbg(TRANSPORT_CHANNEL,
           "Node %d TCP test client connecting to %d:%d for %d bytes\n",
           TOS_NODE_ID, serverAddress, destinationPort, transferBytes);
-      if (call Transport.connect(fd, &remote) != SUCCESS) {
+      if (call Transport.connect(fd, &remote) != SOCKET_OK) {
          clearTestConnection(fd);
          call Transport.release(fd);
          dbg(TRANSPORT_CHANNEL,
@@ -525,18 +526,20 @@ implementation {
              "Node %d TCP client fd %d established\n", TOS_NODE_ID, fd);
          queueClientData(fd);
       } else {
-         socket_t accepted;
+         socket_t accepted = SOCKET_NONE;
+         socket_result_t acceptResult;
          socket_addr_t local;
          socket_addr_t remote;
          if (serverSocket == SOCKET_NONE) return;
-         accepted = call Transport.accept(serverSocket);
-         if (accepted != fd) {
+         acceptResult = call Transport.accept(serverSocket, &accepted);
+         if (acceptResult == SOCKET_WOULD_BLOCK) return;
+         if (acceptResult != SOCKET_OK) {
             dbg(TRANSPORT_CHANNEL,
-                "Node %d TCP listener could not accept child fd %d\n",
-                TOS_NODE_ID, fd);
+                "Node %d TCP listener could not accept a connection: result %d\n",
+                TOS_NODE_ID, acceptResult);
             return;
          }
-         if (call Transport.endpoints(accepted, &local, &remote) != SUCCESS) {
+         if (call Transport.endpoints(accepted, &local, &remote) != SOCKET_OK) {
             call Transport.release(accepted);
             return;
          }
@@ -609,14 +612,15 @@ implementation {
       clearTestConnection(fd);
    }
 
-   event void Transport.connectionFailed(socket_t fd, uint8_t reason) {
+   event void Transport.connectionFailed(socket_t fd,
+                                         socket_result_t result) {
       test_connection_t *record = testConnection(fd);
       if (record != NULL && record->isClient)
          record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
       logTestProgress(fd, "APP_TRANSFER_FAILURE");
       dbg(TRANSPORT_CHANNEL,
           "Node %d TCP connection fd %d failed, reason %d\n",
-          TOS_NODE_ID, fd, reason);
+          TOS_NODE_ID, fd, result);
       if (record != NULL && record->isClient) {
          dbg(TRANSPORT_CHANNEL,
              "Node %d TCP client transfer failed: accepted %d acknowledged %d of %d\n",

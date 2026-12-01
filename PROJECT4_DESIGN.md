@@ -22,3 +22,17 @@ can share a server port when their peers differ.
 An explicit bind fails if another allocated socket already owns the same local
 address and port. Accepted connections inherit the listener's local endpoint;
 they do not bind again.
+
+## Results and connection events
+
+`connect()` returns `SOCKET_OK` when it starts setup. The later
+`connectionEstablished` or `connectionFailed` event reports the handshake
+result. `accept()` returns `SOCKET_WOULD_BLOCK` at once when no connection is
+ready. It does not wait for network events.
+
+Socket commands use named results for invalid descriptors, invalid state,
+invalid addresses, address conflicts, missing resources, connection failure,
+and would-block. `write()` and `read()` return a positive byte count when they
+move data. They return `SOCKET_WOULD_BLOCK` when they cannot make progress;
+`read()` returns `SOCKET_EOF` after peer close and buffered bytes are drained.
+`socket()` returns `SOCKET_NO_RESOURCES` when the descriptor table is full.
