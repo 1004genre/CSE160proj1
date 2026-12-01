@@ -23,6 +23,8 @@ implementation {
    enum {
       TCP_CONSUMER_PAUSE_MS = 8000,
       TCP_CONSUMER_INTERVAL_MS = 500,
+      PROJECT4_ECHO_MESSAGE_LENGTH = 256,
+      PROJECT4_ECHO_CHUNK_SIZE = 32,
       TCP_TEST_DROP_ANY_DATA = 254,
       TCP_TEST_DROP_SEQ = 0,
       TCP_TEST_DROP_ACK = 1
@@ -79,6 +81,28 @@ implementation {
                  uint8_t protocol, uint16_t seq, const void *payload);
    bool sendRouted(pack *p);
    void processRouted(pack *p);
+
+   uint8_t echoHexDigit(uint8_t value) {
+      value &= 0x0f;
+      return value < 10 ? '0' + value : 'A' + value - 10;
+   }
+
+   // Message format: [N<4 hex node digits>P<2 hex port digits>] <body> LF.
+   uint8_t echoMessageByte(uint16_t sourceAddress, uint8_t sourcePort,
+                           uint16_t offset) {
+      if (offset == 0) return '[';
+      if (offset == 1) return 'N';
+      if (offset >= 2 && offset <= 5) {
+         return echoHexDigit(sourceAddress >> ((5 - offset) * 4));
+      }
+      if (offset == 6) return 'P';
+      if (offset == 7) return echoHexDigit(sourcePort >> 4);
+      if (offset == 8) return echoHexDigit(sourcePort);
+      if (offset == 9) return ']';
+      if (offset == 10) return ' ';
+      if (offset == PROJECT4_ECHO_MESSAGE_LENGTH - 1) return 10;
+      return '!' + ((offset * 7 + sourceAddress % 94 + sourcePort % 94) % 94);
+   }
 
    test_connection_t *testConnection(socket_t fd) {
       if (fd >= MAX_NUM_OF_SOCKETS || !testConnections[fd].active) return NULL;

@@ -54,3 +54,16 @@ once.
 Closing a listener invalidates it when `close()` returns. It clears incoming
 connections that were not accepted. Already accepted connections keep their
 own records and continue independently.
+
+## Echo message format
+
+Each client sends exactly 256 bytes. Bytes 0 through 10 are
+`[N<node><node><node><node>P<port><port>] `, where node and port digits are
+uppercase hexadecimal, with four digits for the node address and two for the
+source port. This is the connection tag. Bytes 11 through 254 are printable
+ASCII bytes computed as `! + ((offset * 7 + node % 94 + port % 94) % 94)`.
+Byte 255 is the only newline: ASCII LF (10). No NUL byte is sent.
+
+The server echoes each read prefix exactly as received. The client checks every
+echo byte against the same construction and succeeds only after all 256 bytes
+match in order.
