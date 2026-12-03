@@ -159,6 +159,12 @@ implementation{
                     readNetwork16(buff), buff[2]);
                 break;
 
+            case CMD_STREAM_NEXT_MESSAGE:
+                dbg(COMMAND_CHANNEL, "Command Type: Project 4 next stream message\n");
+                signal CommandHandler.startNextStreamMessage(
+                    readNetwork16(buff), buff[2], readNetwork16(&buff[3]));
+                break;
+
             default:
                 dbg(COMMAND_CHANNEL, "CMD_ERROR: \"%d\" does not match any known commands.\n", msg->id);
                 break;

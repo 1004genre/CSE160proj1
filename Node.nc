@@ -136,6 +136,9 @@ implementation {
                                              uint8_t tag) {}
    event void CommandHandler.startStreamClient(uint16_t clientAddress,
                                                uint8_t sourcePort) {}
+   event void CommandHandler.startNextStreamMessage(
+       uint16_t clientAddress, uint8_t sourcePort,
+       uint16_t messageLength) {}
 
    // Deliver locally or forward a unicast packet with TTL and route checks.
    void processRouted(pack *p) {

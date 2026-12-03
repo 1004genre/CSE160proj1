@@ -60,10 +60,22 @@ def main():
     for client, port in ((1, 81), (2, 82)):
         wait_for(
             sim, output, log_path,
+            r"node={0} fd=\d+ conn={0}:{1}->3:80 "
+            r"event=ECHO_MESSAGE_CHECK message=1 sent=256 echoed=256 "
+            r"mismatches=0 result=OK".format(client, port),
+            120, "client {0}:{1} echo failed".format(client, port))
+
+    for client, port in ((1, 81), (2, 82)):
+        sim.closeTestClient(client, 3, port, 80)
+        sim.runTime(1)
+
+    for client, port in ((1, 81), (2, 82)):
+        wait_for(
+            sim, output, log_path,
             r"node={0} fd=\d+ conn={0}:{1}->3:80 event=ECHO_CLIENT_SUMMARY "
             r"sent=256 acked=256 echoed=256 mismatches=0 result=OK".format(
                 client, port),
-            120, "client {0}:{1} echo failed".format(client, port))
+            120, "client {0}:{1} close failed".format(client, port))
         wait_for(
             sim, output, log_path,
             r"node=3 fd=\d+ conn=3:80->{0}:{1} event=ECHO_SERVER_SUMMARY "

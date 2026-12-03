@@ -223,8 +223,9 @@ make progress, not guarantees that a requested byte count will transfer.
 
 ## 7. Echo message format
 
-Every required client sends exactly 256 bytes with exactly one newline at
-byte offset 255.
+The first message on each required stream is 256 bytes with exactly one
+newline at byte offset 255. The close-isolation demonstration also sends a
+32-byte second message on an existing stream; its newline is at offset 31.
 
 The 11-byte connection tag occupies offsets 0 through 10:
 
@@ -264,6 +265,12 @@ This formula is used only for `i >= 11 && i <= 254`. The exact total is:
 
 No C-string NUL or additional newline is transmitted.
 
+For the second message, the same tag and printable body generator is applied
+from offset zero, with the final byte replaced by LF. Stream clients remain
+open after a complete message until the driver either requests another message
+or asks for graceful close. The legacy `echoClient()` still closes after its
+single 256-byte message.
+
 The server writes exactly each read prefix through the same accepted socket.
 It may print a prefix only after `read()` reports positive bytes; printing does
 not consume receive storage. The client independently reconstructs the expected
@@ -280,12 +287,15 @@ mechanism and exposes the following logical operations:
 | `cmdStreamServer(node, port)` | Creates, binds, and listens on a server socket. |
 | `cmdStreamClient(node, localPort, serverNode, serverPort, tag)` | Creates/binds a client and prepares an independent 256-byte producer/checker. `tag` is a one-byte log label and is not sent in the message. |
 | `cmdStreamStart(node, localPort)` | Releases the prepared client after its connection has established. |
+| `cmdStreamNextMessage(node, localPort, length)` | Starts the 32-byte isolation message on a completed, still-open stream. |
+| `cmdStreamClose(node, serverNode, localPort, serverPort)` | Requests graceful close after the current message has completed. |
 | `cmdStreamConsumerPause(node, listenPort, remoteNode, remotePort)` | Pauses reads for one accepted socket tuple. |
 | `cmdStreamConsumerResume(node, listenPort, remoteNode, remotePort)` | Resumes reads for that tuple. |
 
-These operations are available on `Project4Run` and `TestSim`. Command IDs 16,
-17, and 18 carry the server, prepared-client, and client-start requests.
-Pause/resume reuse the tuple-addressed Project 3 test commands (IDs 11 and 12).
+These operations are available on `Project4Run` and `TestSim`. Command IDs 16
+through 19 carry the server, prepared-client, client-start, and next-message
+requests. `cmdStreamClose()` reuses the tuple-addressed client-close command
+(ID 10). Pause/resume reuse the Project 3 test commands (IDs 11 and 12).
 The older `echoServer(node, listenPort)` and `echoClient(...)` operations
 remain compatible; the latter starts the client immediately.
 
@@ -323,6 +333,12 @@ interleaved progress, for example client and server write/read events from both
 tuples before either transfer reaches completion. Opening a second idle
 connection after completing the first is not sufficient.
 
+Scenario D verifies close isolation on node 3's listener: clients 1:10 and
+1:11 complete their first messages, client 1:11 closes, and client 1:10 sends
+a second 32-byte message without closing. A replacement client then connects
+while 1:10 is still open; the listener accepts it using the descriptor freed
+by 1:11. Finally, 1:10 closes gracefully after both messages.
+
 ## 10. Validation plan
 
 ### Functional evidence
@@ -348,10 +364,10 @@ time for its receive buffer to fill. The other accepted connection must continue
 to transfer and complete during that interval. The paused consumer is then
 resumed and must finish with exact bytes and no mismatch.
 
-Close isolation is demonstrated by keeping one connection open after validating
-its 256-byte echo, closing the other, and exchanging a second short
-newline-terminated message on the still-open socket. The listener remains
-available and the listener capacity is reused after documented cleanup.
+Scenario D verifies close isolation by keeping one connection open after its
+256-byte echo, closing the other, and exchanging a second short
+newline-terminated message on the still-open socket. It also checks that the
+listener remains available and reuses the released accepted descriptor.
 
 ### Error and capacity evidence
 

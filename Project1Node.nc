@@ -87,4 +87,7 @@ implementation {
                                              uint8_t tag) {}
    event void CommandHandler.startStreamClient(uint16_t clientAddress,
                                                uint8_t sourcePort) {}
+   event void CommandHandler.startNextStreamMessage(
+       uint16_t clientAddress, uint8_t sourcePort,
+       uint16_t messageLength) {}
 }

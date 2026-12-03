@@ -24,6 +24,7 @@ implementation {
       TCP_CONSUMER_PAUSE_MS = 8000,
       TCP_CONSUMER_INTERVAL_MS = 500,
       PROJECT4_ECHO_MESSAGE_LENGTH = 256,
+      PROJECT4_ECHO_ISOLATION_MESSAGE_LENGTH = 32,
       PROJECT4_ECHO_CHUNK_SIZE = 32,
       PROJECT4_ECHO_WRITE_CHUNK_SIZE = 31,
       PROJECT4_ECHO_SERVER_READ_SIZE = 19,
@@ -46,6 +47,8 @@ implementation {
       bool closeStarted;
       bool echoMode;
       bool streamStarted;
+      bool streamMode;
+      bool messageComplete;
       bool echoNewlineSeen;
       bool echoFailed;
       uint16_t localAddress;
@@ -55,10 +58,17 @@ implementation {
       uint8_t remotePort;
       uint8_t echoSourcePort;
       uint8_t streamTag;
+      uint8_t messageNumber;
+      uint8_t echoMessageNumber;
       uint16_t requestedBytes;
       uint16_t acceptedBytes;
       uint16_t acknowledgedBytes;
       uint16_t consumedBytes;
+      uint16_t messageLength;
+      uint16_t messageStartAccepted;
+      uint16_t messageStartConsumed;
+      uint16_t echoMessageLength;
+      uint16_t echoMessageOffset;
       uint16_t mismatches;
       uint16_t echoSentBytes;
       uint8_t echoPendingLength;
@@ -104,7 +114,7 @@ implementation {
 
    // Message format: [N<4 hex node digits>P<2 hex port digits>] <body> LF.
    uint8_t echoMessageByte(uint16_t sourceAddress, uint8_t sourcePort,
-                           uint16_t offset) {
+                           uint16_t offset, uint16_t messageLength) {
       if (offset == 0) return '[';
       if (offset == 1) return 'N';
       if (offset >= 2 && offset <= 5) {
@@ -115,7 +125,7 @@ implementation {
       if (offset == 8) return echoHexDigit(sourcePort);
       if (offset == 9) return ']';
       if (offset == 10) return ' ';
-      if (offset == PROJECT4_ECHO_MESSAGE_LENGTH - 1) return 10;
+      if (offset == messageLength - 1) return 10;
       return '!' + ((offset * 7 + sourceAddress % 94 + sourcePort % 94) % 94);
    }
 
@@ -268,20 +278,36 @@ implementation {
       }
    }
 
-   void logEchoInput(socket_t fd, const uint8_t *data, uint8_t length,
-                     uint16_t startOffset) {
+   void logEchoInput(socket_t fd, const uint8_t *data, uint8_t length) {
       test_connection_t *record = testConnection(fd);
       uint8_t i;
       if (record == NULL) return;
       for (i = 0; i < length; i++) {
          if (data[i] == 10) {
             if (record->echoNewlineSeen ||
-                startOffset + i != PROJECT4_ECHO_MESSAGE_LENGTH - 1) {
+                record->echoMessageOffset != record->echoMessageLength - 1) {
                record->mismatches++;
             }
             record->echoNewlineSeen = TRUE;
-         } else if (record->echoNewlineSeen) {
-            record->mismatches++;
+            record->echoMessageOffset = 0;
+            if (record->echoMessageNumber == 1) {
+               record->echoMessageNumber = 2;
+               record->echoMessageLength =
+                  PROJECT4_ECHO_ISOLATION_MESSAGE_LENGTH;
+            }
+         } else {
+            if (record->echoNewlineSeen) {
+               if (record->echoMessageNumber == 2 &&
+                   record->echoMessageOffset == 0) {
+                  record->requestedBytes +=
+                     PROJECT4_ECHO_ISOLATION_MESSAGE_LENGTH;
+               }
+               record->echoNewlineSeen = FALSE;
+            }
+            if (record->echoMessageOffset >= record->echoMessageLength - 1) {
+               record->mismatches++;
+            }
+            record->echoMessageOffset++;
          }
          dbg(PROJECT4_APP_CHANNEL,
              "t=%s node=%d fd=%d conn=%d:%d->%d:%d RX byte=%c\n",
@@ -296,7 +322,6 @@ implementation {
       int16_t result;
       int16_t amount;
       uint8_t offered;
-      uint16_t oldCount;
       if (record == NULL || record->isClient || !record->echoMode ||
           !record->established) return;
 
@@ -324,7 +349,6 @@ implementation {
       amount = call Transport.read(fd, record->echoPending,
                                    PROJECT4_ECHO_SERVER_READ_SIZE);
       if (amount <= 0) return;
-      oldCount = record->consumedBytes;
       record->consumedBytes += amount;
       record->echoPendingLength = amount;
       record->echoPendingOffset = 0;
@@ -333,27 +357,35 @@ implementation {
           sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
           record->localPort, record->remoteAddress, record->remotePort,
           PROJECT4_ECHO_SERVER_READ_SIZE, amount, record->consumedBytes);
-      logEchoInput(fd, record->echoPending, amount, oldCount);
+      logEchoInput(fd, record->echoPending, amount);
       logTestProgress(fd, "ECHO_READ");
    }
 
-   void maybeCloseEchoClient(socket_t fd) {
+   void maybeCompleteEchoMessage(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       bool validMessage;
+      uint16_t messageSent;
+      uint16_t messageEchoed;
       if (record == NULL || !record->isClient || !record->echoMode ||
-          record->closeStarted ||
-          record->acceptedBytes != PROJECT4_ECHO_MESSAGE_LENGTH ||
-          record->consumedBytes < PROJECT4_ECHO_MESSAGE_LENGTH) return;
+          record->closeStarted || record->messageComplete) return;
+      messageSent = record->acceptedBytes - record->messageStartAccepted;
+      messageEchoed = record->consumedBytes - record->messageStartConsumed;
+      if (messageSent != record->messageLength ||
+          messageEchoed < record->messageLength) return;
       validMessage = !record->echoFailed && record->mismatches == 0 &&
-                     record->consumedBytes == PROJECT4_ECHO_MESSAGE_LENGTH &&
+                     messageEchoed == record->messageLength &&
                      record->echoNewlineSeen;
       dbg(PROJECT4_APP_CHANNEL,
-          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CHECK sent=%d echoed=%d mismatches=%d result=%s\n",
+          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_MESSAGE_CHECK message=%d sent=%d echoed=%d totalSent=%d totalEchoed=%d mismatches=%d result=%s\n",
           sim_time_string(), TOS_NODE_ID, fd,
           record->localAddress, record->localPort,
           record->remoteAddress, record->remotePort,
+          record->messageNumber, messageSent, messageEchoed,
           record->acceptedBytes, record->consumedBytes, record->mismatches,
           validMessage ? "OK" : "FAIL");
+      if (!validMessage) record->echoFailed = TRUE;
+      record->messageComplete = TRUE;
+      if (record->streamMode) return;
       if (call Transport.close(fd) == SOCKET_OK) {
          record->closeStarted = TRUE;
          logTestProgress(fd, "ECHO_CLOSE_REQUEST");
@@ -368,6 +400,7 @@ implementation {
       uint8_t echoed[PROJECT4_ECHO_CLIENT_READ_SIZE];
       uint16_t remaining;
       uint16_t offered;
+      uint16_t messageOffset;
       uint16_t startOffset;
       uint16_t offset;
       uint16_t i;
@@ -375,16 +408,18 @@ implementation {
       int16_t amount;
       if (record == NULL || !record->isClient || !record->echoMode ||
           !record->established || !record->streamStarted ||
-          record->closeStarted) return;
+          record->closeStarted || record->messageComplete) return;
 
-      if (record->acceptedBytes < PROJECT4_ECHO_MESSAGE_LENGTH) {
-         remaining = PROJECT4_ECHO_MESSAGE_LENGTH - record->acceptedBytes;
+      messageOffset = record->acceptedBytes - record->messageStartAccepted;
+      if (messageOffset < record->messageLength) {
+         remaining = record->messageLength - messageOffset;
          offered = remaining < PROJECT4_ECHO_WRITE_CHUNK_SIZE ?
                    remaining : PROJECT4_ECHO_WRITE_CHUNK_SIZE;
          for (i = 0; i < offered; i++) {
             data[i] = echoMessageByte(record->echoSourceAddress,
                                       record->echoSourcePort,
-                                      record->acceptedBytes + i);
+                                      messageOffset + i,
+                                      record->messageLength);
          }
          result = call Transport.write(fd, data, offered);
          if (result > 0) {
@@ -402,17 +437,18 @@ implementation {
 
       amount = call Transport.read(fd, echoed, sizeof(echoed));
       if (amount > 0) {
-         startOffset = record->consumedBytes;
+         startOffset = record->consumedBytes - record->messageStartConsumed;
          for (i = 0; i < amount; i++) {
             offset = startOffset + i;
-            if (offset >= PROJECT4_ECHO_MESSAGE_LENGTH ||
+            if (offset >= record->messageLength ||
                 echoed[i] != echoMessageByte(record->echoSourceAddress,
-                                             record->echoSourcePort, offset)) {
+                                             record->echoSourcePort, offset,
+                                             record->messageLength)) {
                record->mismatches++;
             }
             if (echoed[i] == 10) {
                if (record->echoNewlineSeen ||
-                   offset != PROJECT4_ECHO_MESSAGE_LENGTH - 1) {
+                   offset != record->messageLength - 1) {
                   record->mismatches++;
                }
                record->echoNewlineSeen = TRUE;
@@ -430,7 +466,7 @@ implementation {
       } else if (amount != SOCKET_WOULD_BLOCK && amount != SOCKET_EOF) {
          record->echoFailed = TRUE;
       }
-      maybeCloseEchoClient(fd);
+      maybeCompleteEchoMessage(fd);
    }
 
    event void Boot.booted() {
@@ -633,7 +669,8 @@ implementation {
 
    void configureEchoClient(uint16_t clientAddress, uint16_t serverAddress,
                              uint8_t sourcePort, uint8_t destinationPort,
-                             uint8_t tag, bool startImmediately) {
+                             uint8_t tag, bool startImmediately,
+                             bool streamMode) {
       socket_addr_t local;
       socket_addr_t remote;
       socket_t fd;
@@ -668,6 +705,7 @@ implementation {
       testConnections[fd].isClient = TRUE;
       testConnections[fd].echoMode = TRUE;
       testConnections[fd].streamStarted = startImmediately;
+      testConnections[fd].streamMode = streamMode;
       testConnections[fd].localAddress = clientAddress;
       testConnections[fd].remoteAddress = serverAddress;
       testConnections[fd].localPort = sourcePort;
@@ -676,6 +714,8 @@ implementation {
       testConnections[fd].echoSourcePort = sourcePort;
       testConnections[fd].streamTag = tag;
       testConnections[fd].requestedBytes = PROJECT4_ECHO_MESSAGE_LENGTH;
+      testConnections[fd].messageLength = PROJECT4_ECHO_MESSAGE_LENGTH;
+      testConnections[fd].messageNumber = 1;
       dbg(PROJECT4_APP_CHANNEL,
           "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CONNECT\n",
           sim_time_string(), TOS_NODE_ID, fd, clientAddress, sourcePort,
@@ -700,7 +740,7 @@ implementation {
                                             uint8_t sourcePort,
                                             uint8_t destinationPort) {
       configureEchoClient(clientAddress, serverAddress, sourcePort,
-                          destinationPort, 0, TRUE);
+                          destinationPort, 0, TRUE, FALSE);
    }
 
    event void CommandHandler.setStreamClient(uint16_t clientAddress,
@@ -709,7 +749,7 @@ implementation {
                                               uint8_t destinationPort,
                                               uint8_t tag) {
       configureEchoClient(clientAddress, serverAddress, sourcePort,
-                          destinationPort, tag, FALSE);
+                          destinationPort, tag, FALSE, TRUE);
    }
 
    event void CommandHandler.startStreamClient(uint16_t clientAddress,
@@ -742,6 +782,49 @@ implementation {
           sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
           record->localPort, record->remoteAddress, record->remotePort,
           record->streamTag, record->established);
+      if (record->established) serviceEchoClient(fd);
+   }
+
+   event void CommandHandler.startNextStreamMessage(
+       uint16_t clientAddress, uint8_t sourcePort, uint16_t messageLength) {
+      socket_t fd;
+      test_connection_t *record = NULL;
+      if (clientAddress != TOS_NODE_ID || sourcePort == 0 ||
+          messageLength != PROJECT4_ECHO_ISOLATION_MESSAGE_LENGTH) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=STREAM_NEXT_ERROR reason=invalid-arguments\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
+         test_connection_t *candidate = testConnection(fd);
+         if (candidate != NULL && candidate->isClient &&
+             candidate->echoMode && candidate->localPort == sourcePort) {
+            record = candidate;
+            break;
+         }
+      }
+      if (record == NULL || !record->streamMode ||
+          !record->messageComplete || record->closeStarted ||
+          record->echoFailed || record->mismatches != 0 ||
+          record->requestedBytes + messageLength > TCP_MAX_TRANSFER_BYTES) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=STREAM_NEXT_ERROR local=%d:%d reason=not-ready\n",
+             sim_time_string(), TOS_NODE_ID, clientAddress, sourcePort);
+         return;
+      }
+      record->messageStartAccepted = record->acceptedBytes;
+      record->messageStartConsumed = record->consumedBytes;
+      record->messageLength = messageLength;
+      record->messageNumber++;
+      record->requestedBytes += messageLength;
+      record->messageComplete = FALSE;
+      record->echoNewlineSeen = FALSE;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_NEXT_MESSAGE message=%d length=%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+          record->localPort, record->remoteAddress, record->remotePort,
+          record->messageNumber, record->messageLength);
       if (record->established) serviceEchoClient(fd);
    }
 
@@ -819,6 +902,27 @@ implementation {
          dbg(TRANSPORT_CHANNEL,
              "Node %d rejected TCP close command: no matching client\n",
              TOS_NODE_ID);
+         return;
+      }
+      if (record->echoMode && record->streamMode) {
+         if (!record->messageComplete || record->closeStarted) {
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d event=STREAM_CLOSE_ERROR reason=message-in-progress\n",
+                sim_time_string(), TOS_NODE_ID, fd);
+            return;
+         }
+         if (call Transport.close(fd) != SOCKET_OK) {
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d event=STREAM_CLOSE_ERROR reason=transport-rejected\n",
+                sim_time_string(), TOS_NODE_ID, fd);
+            return;
+         }
+         record->closeStarted = TRUE;
+         logTestProgress(fd, "STREAM_CLOSE_REQUEST");
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_CLOSE_REQUEST\n",
+             sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+             record->localPort, record->remoteAddress, record->remotePort);
          return;
       }
       record->closeRequested = TRUE;
@@ -941,6 +1045,9 @@ implementation {
          if (serverEchoMode) {
             testConnections[accepted].requestedBytes =
                PROJECT4_ECHO_MESSAGE_LENGTH;
+            testConnections[accepted].echoMessageLength =
+               PROJECT4_ECHO_MESSAGE_LENGTH;
+            testConnections[accepted].echoMessageNumber = 1;
             testConnections[accepted].echoSourceAddress = remote.addr;
             testConnections[accepted].echoSourcePort = remote.port;
             dbg(PROJECT4_APP_CHANNEL,
@@ -1004,10 +1111,8 @@ implementation {
       if (record == NULL) return;
       if (!record->isClient) {
          if (record->echoMode) {
-            bool success = record->consumedBytes ==
-                           PROJECT4_ECHO_MESSAGE_LENGTH &&
-                           record->echoSentBytes ==
-                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+            bool success = record->consumedBytes > 0 &&
+                           record->consumedBytes == record->echoSentBytes &&
                            record->echoNewlineSeen && record->mismatches == 0;
             dbg(PROJECT4_APP_CHANNEL,
                 "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_SERVER_SUMMARY received=%d echoed=%d result=%s\n",
@@ -1026,12 +1131,9 @@ implementation {
       } else {
          record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
          if (record->echoMode) {
-            bool success = record->acceptedBytes ==
-                           PROJECT4_ECHO_MESSAGE_LENGTH &&
-                           record->acknowledgedBytes ==
-                           PROJECT4_ECHO_MESSAGE_LENGTH &&
-                           record->consumedBytes ==
-                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+            bool success = record->acceptedBytes == record->requestedBytes &&
+                           record->acknowledgedBytes == record->requestedBytes &&
+                           record->consumedBytes == record->requestedBytes &&
                            record->echoNewlineSeen &&
                            record->mismatches == 0 && !record->echoFailed;
             dbg(PROJECT4_APP_CHANNEL,

@@ -272,20 +272,26 @@ listener on node 3 port 80, and checks clients 1:81 and 2:82 for exact echoed
 bytes and successful connection cleanup. Its log is
 `logs/project4-text-echo.log`.
 
-Run the four-node concurrency scenarios and pause/resume exercise with:
+Run the four-node concurrency scenarios, pause/resume, and close-isolation
+exercise with:
 
 ```sh
 python2 tests/project4/concurrent_streams.py --scenario all
 ```
 
-The driver covers same-listener clients (A), two server listeners (B), and
-same-source-port clients on separate nodes (C). Scenario A pauses one accepted
-consumer while the other connection completes. With `--scenario all`, each
-case runs in a fresh Python process so TOSSIM state from one simulation cannot
-interfere with the next. Scenario A verifies an observed partial write, partial
-read, and a full 128-byte paused receive buffer. Logs are written separately:
+The driver covers same-listener clients (A), two server listeners (B),
+same-source-port clients on separate nodes (C), and close isolation with
+listener descriptor reuse (D). Scenario A pauses one accepted consumer while
+the other connection completes. With `--scenario all`, each case runs in a
+fresh Python process so TOSSIM state from one simulation cannot interfere with
+the next. Scenario A verifies an observed partial write, partial read, and a
+full 128-byte paused receive buffer. Scenario D keeps a stream open for a
+second 32-byte message after its peer connection closes. Logs are written
+separately:
 `logs/project4-scenario-a.log`, `logs/project4-scenario-b.log`, and
-`logs/project4-scenario-c.log`. Use `--scenario A`, `B`, or `C` to run one case.
+`logs/project4-scenario-c.log`; Scenario D uses
+`logs/project4-close-isolation.log`. Use `--scenario A`, `B`, `C`, or `D` to
+run one case.
 
 Run the final-size sliding-window baseline with:
 

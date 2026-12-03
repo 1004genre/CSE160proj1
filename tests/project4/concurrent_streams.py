@@ -42,17 +42,38 @@ def wait_for(runner, pattern, seconds, message):
     raise RuntimeError("{0}; see {1}".format(message, runner.logPath))
 
 
-def client_summary_pattern(client, source_port, server, dest_port):
+def client_summary_pattern(client, source_port, server, dest_port, total=256):
     return (r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
-            r"event=ECHO_CLIENT_SUMMARY sent=256 acked=256 echoed=256 "
+            r"event=ECHO_CLIENT_SUMMARY sent={4} acked={4} echoed={4} "
             r"mismatches=0 result=OK").format(
-                client, source_port, server, dest_port)
+                client, source_port, server, dest_port, total)
 
 
-def server_summary_pattern(client, source_port, server, dest_port):
+def server_summary_pattern(client, source_port, server, dest_port, total=256):
     return (r"node={2} fd=\d+ conn={2}:{3}->{0}:{1} "
-            r"event=ECHO_SERVER_SUMMARY received=256 echoed=256 result=OK"
-            ).format(client, source_port, server, dest_port)
+            r"event=ECHO_SERVER_SUMMARY received={4} echoed={4} result=OK"
+            ).format(client, source_port, server, dest_port, total)
+
+
+def message_check_pattern(client, source_port, server, dest_port,
+                          message, length):
+    return (r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
+            r"event=ECHO_MESSAGE_CHECK message={4} sent={5} echoed={5} "
+            r".*mismatches=0 result=OK").format(
+                client, source_port, server, dest_port, message, length)
+
+
+def accepted_descriptor(log, server, listen_port, client, source_port):
+    match = re.search(
+        r"node={0} fd=(\d+) conn={0}:{1}->{2}:{3} "
+        r"event=STREAM_ACCEPTED".format(
+            server, listen_port, client, source_port),
+        log)
+    if match is None:
+        raise RuntimeError(
+            "No accepted descriptor was logged for {0}:{1}".format(
+                client, source_port))
+    return int(match.group(1))
 
 
 def verify_interleaving(log, clients):
@@ -161,24 +182,30 @@ def run_scenario(name, pause_first):
         if paused is not None:
             other = scenario["clients"][1]
             client, source_port, server, dest_port, unused_tag = other
-            wait_for(runner, client_summary_pattern(
-                client, source_port, server, dest_port), 120,
+            wait_for(runner, message_check_pattern(
+                client, source_port, server, dest_port, 1, 256), 120,
                 "Unpaused connection did not complete during the paused transfer")
-            wait_for(runner, server_summary_pattern(
-                client, source_port, server, dest_port), 30,
-                "Server did not verify the unpaused connection")
             log = read_log(runner.logPath)
             paused_client, paused_port, paused_server, paused_dest, unused_tag = paused
-            if re.search(client_summary_pattern(
-                    paused_client, paused_port, paused_server, paused_dest), log):
+            if re.search(message_check_pattern(
+                    paused_client, paused_port, paused_server, paused_dest,
+                    1, 256), log):
                 raise RuntimeError("Paused connection completed before resume")
             runner.cmdStreamConsumerResume(
                 paused_server, paused_dest, paused_client, paused_port)
 
         for client, source_port, server, dest_port, unused_tag in scenario["clients"]:
+            wait_for(runner, message_check_pattern(
+                client, source_port, server, dest_port, 1, 256), 120,
+                "Client message failed for {0}:{1}".format(client, source_port))
+
+        for client, source_port, server, dest_port, unused_tag in scenario["clients"]:
+            runner.cmdStreamClose(client, server, source_port, dest_port)
+
+        for client, source_port, server, dest_port, unused_tag in scenario["clients"]:
             wait_for(runner, client_summary_pattern(
                 client, source_port, server, dest_port), 120,
-                "Client echo failed for {0}:{1}".format(client, source_port))
+                "Client close failed for {0}:{1}".format(client, source_port))
             wait_for(runner, server_summary_pattern(
                 client, source_port, server, dest_port), 30,
                 "Server echo failed for {0}:{1}".format(client, source_port))
@@ -199,17 +226,153 @@ def run_scenario(name, pause_first):
         runner.close()
 
 
+def run_close_isolation():
+    runner = Project4Run(logName="project4-close-isolation.log")
+    server, listen_port = 3, 41
+    kept = (1, 10, server, listen_port, 1)
+    closed = (1, 11, server, listen_port, 2)
+    replacement = (4, 12, server, listen_port, 3)
+    try:
+        runner.cmdStreamServer(server, listen_port)
+        for client, source_port, dest, dest_port, tag in (kept, closed):
+            runner.cmdStreamClient(client, source_port, dest, dest_port, tag)
+
+        for client, source_port, dest, dest_port, tag in (kept, closed):
+            wait_for(
+                runner,
+                r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
+                r"event=STREAM_ESTABLISHED tag={4}".format(
+                    client, source_port, dest, dest_port, tag),
+                40, "Connection {0}:{1} did not establish".format(
+                    client, source_port))
+            wait_for(
+                runner,
+                r"node={2} fd=\d+ conn={2}:{3}->{0}:{1} "
+                r"event=STREAM_ACCEPTED".format(
+                    client, source_port, dest, dest_port),
+                20, "Server did not accept {0}:{1}".format(
+                    client, source_port))
+
+        for client, source_port, dest, dest_port, unused_tag in (kept, closed):
+            runner.cmdStreamStart(client, source_port)
+        for client, source_port, dest, dest_port, unused_tag in (kept, closed):
+            wait_for(
+                runner,
+                message_check_pattern(
+                    client, source_port, dest, dest_port, 1, 256),
+                120, "First message failed for {0}:{1}".format(
+                    client, source_port))
+
+        before_close = read_log(runner.logPath)
+        closed_fd = accepted_descriptor(
+            before_close, server, listen_port, closed[0], closed[1])
+        runner.cmdStreamClose(
+            closed[0], closed[2], closed[1], closed[3])
+        wait_for(
+            runner,
+            client_summary_pattern(
+                closed[0], closed[1], closed[2], closed[3]),
+            120, "The selected connection did not close")
+        wait_for(
+            runner,
+            server_summary_pattern(
+                closed[0], closed[1], closed[2], closed[3]),
+            30, "The server did not release the selected connection")
+
+        log = read_log(runner.logPath)
+        if re.search(client_summary_pattern(
+                kept[0], kept[1], kept[2], kept[3]), log):
+            raise RuntimeError("Closing one socket closed the kept connection")
+
+        runner.cmdStreamNextMessage(kept[0], kept[1], 32)
+        wait_for(
+            runner,
+            message_check_pattern(
+                kept[0], kept[1], kept[2], kept[3], 2, 32),
+            120, "The second short message failed on the kept connection")
+        log = read_log(runner.logPath)
+        if re.search(client_summary_pattern(
+                kept[0], kept[1], kept[2], kept[3], 288), log):
+            raise RuntimeError(
+                "The kept connection closed after its second message")
+
+        runner.cmdStreamClient(
+            replacement[0], replacement[1], replacement[2],
+            replacement[3], replacement[4])
+        wait_for(
+            runner,
+            r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
+            r"event=STREAM_ESTABLISHED tag={4}".format(
+                replacement[0], replacement[1], replacement[2],
+                replacement[3], replacement[4]),
+            40, "Listener did not accept a replacement client")
+        wait_for(
+            runner,
+            r"node={2} fd=\d+ conn={2}:{3}->{0}:{1} "
+            r"event=STREAM_ACCEPTED".format(
+                replacement[0], replacement[1],
+                replacement[2], replacement[3]),
+            20, "Listener did not accept the replacement connection")
+        new_fd = accepted_descriptor(
+            read_log(runner.logPath), server, listen_port,
+            replacement[0], replacement[1])
+        if new_fd != closed_fd:
+            raise RuntimeError(
+                "The released accepted descriptor was not reused")
+        runner.cmdStreamStart(replacement[0], replacement[1])
+        wait_for(
+            runner,
+            message_check_pattern(
+                replacement[0], replacement[1], replacement[2],
+                replacement[3], 1, 256),
+            120, "Replacement client echo failed")
+        runner.cmdStreamClose(
+            replacement[0], replacement[2],
+            replacement[1], replacement[3])
+        wait_for(
+            runner,
+            client_summary_pattern(
+                replacement[0], replacement[1],
+                replacement[2], replacement[3]),
+            120, "Replacement client did not close")
+        wait_for(
+            runner,
+            server_summary_pattern(
+                replacement[0], replacement[1],
+                replacement[2], replacement[3]),
+            30, "Replacement server connection did not close")
+
+        runner.cmdStreamClose(kept[0], kept[2], kept[1], kept[3])
+        wait_for(
+            runner,
+            client_summary_pattern(
+                kept[0], kept[1], kept[2], kept[3], 288),
+            120, "Kept connection did not close after both messages")
+        wait_for(
+            runner,
+            server_summary_pattern(
+                kept[0], kept[1], kept[2], kept[3], 288),
+            30, "Kept server connection did not close cleanly")
+        print "PASS: close isolation, second message, and listener reuse"
+        print "Detailed TOSSIM output: {0}".format(runner.logPath)
+    finally:
+        runner.close()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run Project 4 concurrent stream socket scenarios")
-    parser.add_argument("--scenario", choices=("A", "B", "C", "all"),
+    parser.add_argument("--scenario", choices=("A", "B", "C", "D", "all"),
                         default="all")
     args = parser.parse_args()
     if args.scenario == "all":
         script = os.path.abspath(__file__)
-        for name in ("A", "B", "C"):
+        for name in ("A", "B", "C", "D"):
             subprocess.check_call(
                 [sys.executable, script, "--scenario", name])
+        return
+    if args.scenario == "D":
+        run_close_isolation()
         return
     run_scenario(args.scenario, pause_first=(args.scenario == "A"))
 

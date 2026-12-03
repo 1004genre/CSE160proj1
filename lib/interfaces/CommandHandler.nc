@@ -33,4 +33,7 @@ interface CommandHandler{
                               uint8_t sourcePort, uint8_t destinationPort,
                               uint8_t tag);
    event void startStreamClient(uint16_t clientAddress, uint8_t sourcePort);
+   event void startNextStreamMessage(uint16_t clientAddress,
+                                     uint8_t sourcePort,
+                                     uint16_t messageLength);
 }

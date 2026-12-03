@@ -23,6 +23,7 @@ class TestSim:
     CMD_STREAM_SERVER = 16
     CMD_STREAM_CLIENT = 17
     CMD_STREAM_START = 18
+    CMD_STREAM_NEXT_MESSAGE = 19
     TEST_DROP_ANY_DATA = 254
     TEST_DROP_SEQUENCE = 0
     TEST_DROP_ACKNOWLEDGMENT = 1
@@ -202,6 +203,20 @@ class TestSim:
             raise ValueError('Stream source port must be between 1 and 255')
         payload = self._encode16(clientAddress) + chr(sourcePort)
         self.sendCMD(self.CMD_STREAM_START, clientAddress, payload)
+
+    def cmdStreamNextMessage(self, clientAddress, sourcePort, messageLength):
+        if not 1 <= sourcePort <= 255:
+            raise ValueError('Stream source port must be between 1 and 255')
+        if messageLength != 32:
+            raise ValueError('The isolation message must be 32 bytes')
+        payload = (self._encode16(clientAddress) + chr(sourcePort) +
+                   self._encode16(messageLength))
+        self.sendCMD(self.CMD_STREAM_NEXT_MESSAGE, clientAddress, payload)
+
+    def cmdStreamClose(self, clientAddress, serverAddress, sourcePort,
+                       destinationPort):
+        self.closeTestClient(clientAddress, serverAddress, sourcePort,
+                             destinationPort)
 
     def testClient(self, clientAddress, serverAddress, sourcePort,
                    destinationPort, transferBytes):

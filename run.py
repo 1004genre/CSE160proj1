@@ -139,6 +139,16 @@ class Project4Run(object):
         self.sim.cmdStreamStart(clientAddress, sourcePort)
         self.runTime(1)
 
+    def cmdStreamNextMessage(self, clientAddress, sourcePort, messageLength):
+        self.sim.cmdStreamNextMessage(clientAddress, sourcePort, messageLength)
+        self.runTime(1)
+
+    def cmdStreamClose(self, clientAddress, serverAddress, sourcePort,
+                       destinationPort):
+        self.sim.cmdStreamClose(clientAddress, serverAddress, sourcePort,
+                                destinationPort)
+        self.runTime(1)
+
     def cmdStreamConsumerPause(self, serverAddress, listenPort,
                                clientAddress, sourcePort):
         self.sim.cmdStreamConsumerPause(serverAddress, listenPort,
