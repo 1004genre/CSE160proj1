@@ -18,6 +18,7 @@ char TRANSPORT_CHANNEL[]="transport";
 // Timestamped transport test events stay separate from routing diagnostics.
 char PROJECT3_TGEN_CHANNEL[]="Project3TGen";
 char PROJECT4_APP_CHANNEL[]="Project4App";
+char PROJECT4_SOCKET_CHANNEL[]="Project4Sockets";
 
 // Personal Debuggin Channels for some of the additional models implemented.
 char HASHMAP_CHANNEL[]="hashmap";

@@ -24,6 +24,7 @@ class TestSim:
     CMD_STREAM_CLIENT = 17
     CMD_STREAM_START = 18
     CMD_STREAM_NEXT_MESSAGE = 19
+    CMD_SOCKET_API_VALIDATION = 20
     TEST_DROP_ANY_DATA = 254
     TEST_DROP_SEQUENCE = 0
     TEST_DROP_ACKNOWLEDGMENT = 1
@@ -37,6 +38,7 @@ class TestSim:
     # Test harness subscribes separately to concise Project3TGen events.
     PROJECT3_TGEN_CHANNEL = "Project3TGen"
     PROJECT4_APP_CHANNEL = "Project4App"
+    PROJECT4_SOCKET_CHANNEL = "Project4Sockets"
     HASHMAP_CHANNEL = "hashmap"
 
     def __init__(self, seed=1):
@@ -212,6 +214,9 @@ class TestSim:
         payload = (self._encode16(clientAddress) + chr(sourcePort) +
                    self._encode16(messageLength))
         self.sendCMD(self.CMD_STREAM_NEXT_MESSAGE, clientAddress, payload)
+
+    def cmdSocketApiValidation(self, nodeID):
+        self.sendCMD(self.CMD_SOCKET_API_VALIDATION, nodeID, '')
 
     def cmdStreamClose(self, clientAddress, serverAddress, sourcePort,
                        destinationPort):

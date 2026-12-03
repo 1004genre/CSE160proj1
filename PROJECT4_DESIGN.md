@@ -274,8 +274,9 @@ single 256-byte message.
 The server writes exactly each read prefix through the same accepted socket.
 It may print a prefix only after `read()` reports positive bytes; printing does
 not consume receive storage. The client independently reconstructs the expected
-byte at each offset and tracks echo length and mismatches. `ECHO_OK` requires
-256 bytes, every byte in order, and one LF only at offset 255.
+byte at each offset and tracks echo length and mismatches. Each
+`ECHO_MESSAGE_CHECK` requires the exact message length, every byte in order,
+and one LF only at the final offset.
 
 ## 8. Test-driver commands
 
@@ -294,7 +295,10 @@ mechanism and exposes the following logical operations:
 
 These operations are available on `Project4Run` and `TestSim`. Command IDs 16
 through 19 carry the server, prepared-client, client-start, and next-message
-requests. `cmdStreamClose()` reuses the tuple-addressed client-close command
+requests. `cmdSocketApiValidation(node)` is a simulator-only test control
+(command ID 20) that runs local `Transport` API checks and logs to
+`Project4Sockets`; it is not part of the stream protocol.
+`cmdStreamClose()` reuses the tuple-addressed client-close command
 (ID 10). Pause/resume reuse the Project 3 test commands (IDs 11 and 12).
 The older `echoServer(node, listenPort)` and `echoClient(...)` operations
 remain compatible; the latter starts the client immediately.
@@ -315,7 +319,9 @@ The stable core topology is four nodes:
 - no 1--3 or 1--4 direct link
 
 Neighbor discovery and DV route convergence run before sockets. `ping` must
-succeed from every client node to every required server node.
+succeed from every client node to every required server node. The runnable
+drivers issue and verify these pings before creating sockets, then check
+node 2's forwarding log for the stream data in both directions.
 
 | Scenario | Client endpoints | Server endpoints |
 |---|---|---|
@@ -345,6 +351,7 @@ by 1:11. Finally, 1:10 closes gracefully after both messages.
 
 For every scenario, the log must show:
 
+- successful pre-socket route pings for each client/server node pair
 - both `connectionEstablished` events
 - listener and distinct accepted descriptors where applicable
 - interleaved endpoint-labeled progress
@@ -371,15 +378,20 @@ listener remains available and reuses the released accepted descriptor.
 
 ### Error and capacity evidence
 
-A harness or command sequence verifies:
+`tests/project4/api_validation.py` runs the API probes on the listening node
+and over one established stream. A simulator command triggers local API calls;
+it adds no socket or application protocol to the wire. The test verifies:
 
 - `accept()` returns would-block immediately before a handshake completes
 - `read()` returns would-block on an open, empty connection
 - a positive-capacity read after peer close and drain returns EOF
 - an invalid descriptor fails
 - a second bind of an occupied `(node, port)` fails
-- `socket()` or a new SYN reports no resources at table/backlog exhaustion
+- `socket()` reports no resources when all descriptor-table entries are used
 - closing or releasing one descriptor does not invalidate the listener or peers
+
+The close-isolation case also proves listener survival and descriptor reuse;
+its log is `logs/project4-close-isolation.log`.
 
 ### Example log convention
 

@@ -281,8 +281,14 @@ python2 tests/project4/scenario_c.py
 python2 tests/project4/scenario_d.py
 ```
 
-`concurrent_streams.py` remains as a convenience runner for a selected test or
-all tests:
+Run the socket API error and capacity checks with:
+
+```sh
+python2 tests/project4/api_validation.py
+```
+
+`concurrent_streams.py` remains as a convenience runner for a selected
+concurrency scenario or all four concurrency scenarios:
 
 ```sh
 python2 tests/project4/concurrent_streams.py --scenario all
@@ -298,8 +304,12 @@ Scenario A verifies an observed partial write, partial read, and a full
 32-byte message after its peer connection closes. Logs are written separately:
 `logs/project4-scenario-a.log`, `logs/project4-scenario-b.log`, and
 `logs/project4-scenario-c.log`; Scenario D uses
-`logs/project4-close-isolation.log`. Use `--scenario A`, `B`, `C`, or `D` to
-run one case through the convenience runner.
+`logs/project4-close-isolation.log`. `api_validation.py` checks would-block,
+EOF, an invalid descriptor, occupied-port bind, and descriptor-table
+exhaustion in `logs/project4-api-validation.log`. Each scenario pings its
+required client/server routes before starting sockets and checks forwarding
+evidence for the actual stream data. Use `--scenario A`, `B`, `C`, or `D` to
+run one concurrency case through the convenience runner.
 
 Run the final-size sliding-window baseline with:
 

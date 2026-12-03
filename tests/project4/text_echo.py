@@ -8,6 +8,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, ROOT)
 
 from TestSim import TestSim
+from concurrent_streams_common import verify_multi_hop_data
 
 
 def read_log(path):
@@ -40,6 +41,13 @@ def main():
         sim.addChannel(channel, output)
 
     sim.runTime(30)
+    for client in (1, 2):
+        sim.ping(client, 3, "project4-text-route-{0}".format(client))
+        wait_for(
+            sim, output, log_path,
+            r"Node {0} received ping reply from 3 seq \d+".format(client),
+            15, "route ping failed from node {0} to node 3".format(client))
+
     sim.cmdStreamServer(3, 80)
     sim.runTime(1)
     sim.cmdStreamClient(1, 81, 3, 80, 1)
@@ -83,6 +91,7 @@ def main():
             r"received=256 echoed=256 result=OK".format(client, port),
             120, "server echo failed for {0}:{1}".format(client, port))
 
+    verify_multi_hop_data(read_log(log_path), ((1, 3),))
     output.close()
     print "PASS: two clients sent and checked 256-byte text echoes"
     print "Detailed TOSSIM output: {0}".format(log_path)

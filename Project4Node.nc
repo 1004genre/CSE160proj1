@@ -94,6 +94,9 @@ implementation {
    uint16_t nextSequenceNumber = 0;
    socket_t serverSocket = SOCKET_NONE;
    bool serverEchoMode = FALSE;
+   bool socketApiValidationEnabled = FALSE;
+   bool socketApiEmptyReadChecked = FALSE;
+   bool socketApiEofChecked = FALSE;
    test_connection_t testConnections[MAX_NUM_OF_SOCKETS];
    test_drop_rule_t testDropRule;
 
@@ -132,6 +135,14 @@ implementation {
    test_connection_t *testConnection(socket_t fd) {
       if (fd >= MAX_NUM_OF_SOCKETS || !testConnections[fd].active) return NULL;
       return &testConnections[fd];
+   }
+
+   void logSocketApiCheck(const char *check, int16_t actual,
+                          int16_t expected) {
+      dbg(PROJECT4_SOCKET_CHANNEL,
+          "t=%s node=%d event=SOCKET_API_CHECK check=%s result=%s actual=%d expected=%d\n",
+          sim_time_string(), TOS_NODE_ID, check,
+          actual == expected ? "PASS" : "FAIL", actual, expected);
    }
 
    // Match a bounded, validated transport header before any test-only drop.
@@ -348,6 +359,13 @@ implementation {
       if (record->consumerPaused) return;
       amount = call Transport.read(fd, record->echoPending,
                                    PROJECT4_ECHO_SERVER_READ_SIZE);
+      if (amount == SOCKET_EOF) {
+         if (socketApiValidationEnabled && !socketApiEofChecked) {
+            logSocketApiCheck("read-after-close-eof", amount, SOCKET_EOF);
+            socketApiEofChecked = TRUE;
+         }
+         return;
+      }
       if (amount <= 0) return;
       record->consumedBytes += amount;
       record->echoPendingLength = amount;
@@ -665,6 +683,70 @@ implementation {
       dbg(PROJECT4_APP_CHANNEL,
           "t=%s node=%d fd=%d event=STREAM_SERVER_LISTEN local=%d:%d\n",
           sim_time_string(), TOS_NODE_ID, fd, address, listenPort);
+   }
+
+   event void CommandHandler.runSocketApiValidation() {
+      socket_t allocated[MAX_NUM_OF_SOCKETS];
+      socket_t accepted = SOCKET_NONE;
+      socket_t fd;
+      socket_addr_t local;
+      socket_addr_t remote;
+      uint8_t probe = 0;
+      uint8_t count = 0;
+      uint8_t i;
+      int16_t readResult;
+      int16_t releaseResult = SOCKET_OK;
+      socket_result_t result;
+
+      if (serverSocket == SOCKET_NONE || !serverEchoMode) {
+         logSocketApiCheck("listener-ready", SOCKET_ERR_INVALID_STATE,
+                           SOCKET_OK);
+         return;
+      }
+      result = call Transport.endpoints(serverSocket, &local, &remote);
+      if (result != SOCKET_OK) {
+         logSocketApiCheck("listener-endpoints", result, SOCKET_OK);
+         return;
+      }
+
+      socketApiValidationEnabled = TRUE;
+      socketApiEmptyReadChecked = FALSE;
+      socketApiEofChecked = FALSE;
+
+      result = call Transport.accept(serverSocket, &accepted);
+      logSocketApiCheck("accept-would-block", result, SOCKET_WOULD_BLOCK);
+
+      readResult = call Transport.read(SOCKET_NONE, &probe, 1);
+      logSocketApiCheck("read-invalid-descriptor", readResult,
+                        SOCKET_ERR_INVALID_DESCRIPTOR);
+
+      fd = call Transport.socket();
+      if (fd == SOCKET_NO_RESOURCES) {
+         logSocketApiCheck("bind-occupied-port", SOCKET_NO_RESOURCES,
+                           SOCKET_ERR_ADDRESS_IN_USE);
+      } else {
+         result = call Transport.bind(fd, &local);
+         logSocketApiCheck("bind-occupied-port", result,
+                           SOCKET_ERR_ADDRESS_IN_USE);
+         result = call Transport.release(fd);
+         logSocketApiCheck("release-bind-probe", result, SOCKET_OK);
+      }
+
+      while (count < MAX_NUM_OF_SOCKETS) {
+         fd = call Transport.socket();
+         if (fd == SOCKET_NO_RESOURCES) break;
+         allocated[count++] = fd;
+      }
+      fd = call Transport.socket();
+      logSocketApiCheck("socket-table-full", fd, SOCKET_NO_RESOURCES);
+      logSocketApiCheck("socket-table-capacity", count,
+                        MAX_NUM_OF_SOCKETS - 1);
+      for (i = 0; i < count; i++) {
+         result = call Transport.release(allocated[i]);
+         if (result != SOCKET_OK) releaseResult = result;
+      }
+      logSocketApiCheck("release-after-exhaustion", releaseResult,
+                        SOCKET_OK);
    }
 
    void configureEchoClient(uint16_t clientAddress, uint16_t serverAddress,
@@ -1042,6 +1124,14 @@ implementation {
          testConnections[accepted].localPort = local.port;
          testConnections[accepted].remotePort = remote.port;
          testConnections[accepted].echoMode = serverEchoMode;
+         if (serverEchoMode && socketApiValidationEnabled &&
+             !socketApiEmptyReadChecked) {
+            uint8_t probe = 0;
+            int16_t readResult = call Transport.read(accepted, &probe, 1);
+            logSocketApiCheck("read-open-empty-would-block", readResult,
+                              SOCKET_WOULD_BLOCK);
+            socketApiEmptyReadChecked = TRUE;
+         }
          if (serverEchoMode) {
             testConnections[accepted].requestedBytes =
                PROJECT4_ECHO_MESSAGE_LENGTH;

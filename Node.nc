@@ -139,6 +139,7 @@ implementation {
    event void CommandHandler.startNextStreamMessage(
        uint16_t clientAddress, uint8_t sourcePort,
        uint16_t messageLength) {}
+   event void CommandHandler.runSocketApiValidation() {}
 
    // Deliver locally or forward a unicast packet with TTL and route checks.
    void processRouted(pack *p) {

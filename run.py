@@ -114,7 +114,8 @@ class Project4Run(object):
         self.sim.bootAll()
         channels = [self.sim.COMMAND_CHANNEL, self.sim.ROUTING_CHANNEL,
                     self.sim.PROJECT3_TGEN_CHANNEL,
-                    self.sim.PROJECT4_APP_CHANNEL]
+                    self.sim.PROJECT4_APP_CHANNEL,
+                    self.sim.PROJECT4_SOCKET_CHANNEL]
         if transportDebug:
             channels.append(self.sim.TRANSPORT_CHANNEL)
         for channel in channels:
@@ -141,6 +142,10 @@ class Project4Run(object):
 
     def cmdStreamNextMessage(self, clientAddress, sourcePort, messageLength):
         self.sim.cmdStreamNextMessage(clientAddress, sourcePort, messageLength)
+        self.runTime(1)
+
+    def cmdSocketApiValidation(self, nodeID):
+        self.sim.cmdSocketApiValidation(nodeID)
         self.runTime(1)
 
     def cmdStreamClose(self, clientAddress, serverAddress, sourcePort,

@@ -58,6 +58,36 @@ def accepted_descriptor(log, server, listen_port, client, source_port):
     return int(match.group(1))
 
 
+def verify_route_pings(runner, clients):
+    checked = set()
+    for client, source_port, server, dest_port, unused_tag in clients:
+        pair = (client, server)
+        if pair in checked:
+            continue
+        checked.add(pair)
+        runner.sim.ping(client, server, "project4-route-{0}-{1}".format(
+            client, server))
+        wait_for(
+            runner,
+            r"Node {0} received ping reply from {1} seq \d+".format(
+                client, server),
+            15, "Route ping failed from node {0} to node {1}".format(
+                client, server))
+
+
+def verify_multi_hop_data(log, connections):
+    for client, server in connections:
+        for source, destination in ((client, server), (server, client)):
+            pattern = (
+                r"Node 2 Routing Packet - src: {0}, dest: {1}, "
+                r"seq: \d+, next hop: {1}, cost: \d+"
+            ).format(source, destination)
+            if not re.search(pattern, log):
+                raise RuntimeError(
+                    "No multi-hop forwarding evidence for {0}->{1}".format(
+                        source, destination))
+
+
 def verify_interleaving(log, clients):
     first_progress = []
     for client, source_port, server, dest_port, unused_tag in clients:
@@ -118,6 +148,7 @@ def run_scenario(name, scenario, pause_first=False,
     log_name = "project4-scenario-{0}.log".format(name.lower())
     runner = Project4Run(logName=log_name)
     try:
+        verify_route_pings(runner, scenario["clients"])
         for server, port in scenario["servers"]:
             runner.cmdStreamServer(server, port)
             if not re.search(
@@ -194,6 +225,10 @@ def run_scenario(name, scenario, pause_first=False,
 
         log = read_log(runner.logPath)
         verify_interleaving(log, scenario["clients"])
+        verify_multi_hop_data(
+            log, list(set((client, server) for
+                          client, unused_port, server, unused_dest, unused_tag
+                          in scenario["clients"])))
         if verify_partial_io:
             verify_partial_io_and_pause_fill(log, paused)
         if verify_distinct_accepts:

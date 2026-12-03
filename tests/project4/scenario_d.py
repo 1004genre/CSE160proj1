@@ -10,6 +10,8 @@ from concurrent_streams_common import (
     read_log,
     server_summary_pattern,
     wait_for,
+    verify_multi_hop_data,
+    verify_route_pings,
 )
 
 
@@ -20,6 +22,7 @@ def run_close_isolation():
     closed = (1, 11, server, listen_port, 2)
     replacement = (4, 12, server, listen_port, 3)
     try:
+        verify_route_pings(runner, (kept, replacement))
         runner.cmdStreamServer(server, listen_port)
         for client, source_port, dest, dest_port, tag in (kept, closed):
             runner.cmdStreamClient(client, source_port, dest, dest_port, tag)
@@ -140,6 +143,8 @@ def run_close_isolation():
             server_summary_pattern(
                 kept[0], kept[1], kept[2], kept[3], 288),
             30, "Kept server connection did not close cleanly")
+        verify_multi_hop_data(
+            read_log(runner.logPath), ((1, 3), (4, 3)))
         print "PASS: close isolation, second message, and listener reuse"
         print "Detailed TOSSIM output: {0}".format(runner.logPath)
     finally:

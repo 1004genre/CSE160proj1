@@ -165,6 +165,11 @@ implementation{
                     readNetwork16(buff), buff[2], readNetwork16(&buff[3]));
                 break;
 
+            case CMD_SOCKET_API_VALIDATION:
+                dbg(COMMAND_CHANNEL, "Command Type: Project 4 socket API validation\n");
+                signal CommandHandler.runSocketApiValidation();
+                break;
+
             default:
                 dbg(COMMAND_CHANNEL, "CMD_ERROR: \"%d\" does not match any known commands.\n", msg->id);
                 break;

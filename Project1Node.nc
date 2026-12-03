@@ -90,4 +90,5 @@ implementation {
    event void CommandHandler.startNextStreamMessage(
        uint16_t clientAddress, uint8_t sourcePort,
        uint16_t messageLength) {}
+   event void CommandHandler.runSocketApiValidation() {}
 }

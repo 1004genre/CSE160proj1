@@ -36,4 +36,5 @@ interface CommandHandler{
    event void startNextStreamMessage(uint16_t clientAddress,
                                      uint8_t sourcePort,
                                      uint16_t messageLength);
+   event void runSocketApiValidation();
 }

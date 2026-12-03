@@ -10,4 +10,4 @@ SCENARIO = {
 
 
 if __name__ == "__main__":
-    run_scenario("C", SCENARIO)
+    run_scenario("C", SCENARIO, verify_distinct_accepts=True)
