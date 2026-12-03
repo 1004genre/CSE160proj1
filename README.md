@@ -282,7 +282,8 @@ The driver covers same-listener clients (A), two server listeners (B), and
 same-source-port clients on separate nodes (C). Scenario A pauses one accepted
 consumer while the other connection completes. With `--scenario all`, each
 case runs in a fresh Python process so TOSSIM state from one simulation cannot
-interfere with the next. Logs are written separately to
+interfere with the next. Scenario A verifies an observed partial write, partial
+read, and a full 128-byte paused receive buffer. Logs are written separately:
 `logs/project4-scenario-a.log`, `logs/project4-scenario-b.log`, and
 `logs/project4-scenario-c.log`. Use `--scenario A`, `B`, or `C` to run one case.
 

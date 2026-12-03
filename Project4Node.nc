@@ -295,17 +295,24 @@ implementation {
       test_connection_t *record = testConnection(fd);
       int16_t result;
       int16_t amount;
+      uint8_t offered;
       uint16_t oldCount;
       if (record == NULL || record->isClient || !record->echoMode ||
           !record->established) return;
 
       if (record->echoPendingOffset < record->echoPendingLength) {
+         offered = record->echoPendingLength - record->echoPendingOffset;
          result = call Transport.write(
             fd, &record->echoPending[record->echoPendingOffset],
-            record->echoPendingLength - record->echoPendingOffset);
+            offered);
          if (result > 0) {
             record->echoPendingOffset += result;
             record->echoSentBytes += result;
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_WRITE_IO requested=%d accepted=%d acceptedTotal=%d\n",
+                sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+                record->localPort, record->remoteAddress, record->remotePort,
+                offered, result, record->echoSentBytes);
             logTestProgress(fd, "ECHO_WRITE");
          }
          if (record->echoPendingOffset < record->echoPendingLength) return;
@@ -321,6 +328,11 @@ implementation {
       record->consumedBytes += amount;
       record->echoPendingLength = amount;
       record->echoPendingOffset = 0;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_READ_IO capacity=%d read=%d readTotal=%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+          record->localPort, record->remoteAddress, record->remotePort,
+          PROJECT4_ECHO_SERVER_READ_SIZE, amount, record->consumedBytes);
       logEchoInput(fd, record->echoPending, amount, oldCount);
       logTestProgress(fd, "ECHO_READ");
    }
@@ -377,6 +389,11 @@ implementation {
          result = call Transport.write(fd, data, offered);
          if (result > 0) {
             record->acceptedBytes += result;
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_WRITE_IO requested=%d accepted=%d acceptedTotal=%d\n",
+                sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+                record->localPort, record->remoteAddress, record->remotePort,
+                offered, result, record->acceptedBytes);
             logTestProgress(fd, "ECHO_WRITE");
          } else if (result != SOCKET_WOULD_BLOCK) {
             record->echoFailed = TRUE;
@@ -404,6 +421,11 @@ implementation {
             }
          }
          record->consumedBytes += amount;
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_READ_IO capacity=%d read=%d readTotal=%d\n",
+             sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+             record->localPort, record->remoteAddress, record->remotePort,
+             PROJECT4_ECHO_CLIENT_READ_SIZE, amount, record->consumedBytes);
          logTestProgress(fd, "ECHO_READ");
       } else if (amount != SOCKET_WOULD_BLOCK && amount != SOCKET_EOF) {
          record->echoFailed = TRUE;

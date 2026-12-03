@@ -127,23 +127,22 @@ transport-owned storage; it is not acknowledgment or delivery.
 Each client has its own:
 
 - descriptor and endpoint state
-- message offset
-- chunk-offset state
-- write offset
-- echo-check offset
+- accepted-byte message offset and echo-check offset
 - sent, acknowledged, echoed, and mismatch counters
 - established/failed/closing/completed flags
 
 At each bounded timer activation, the client offers at most 31 bytes:
 
 ```text
-write(fd, next_message_byte + writeChunkOffset,
-      min(31, 256 - messageOffset))
+offered = min(31, 256 - acceptedBytes)
+write(fd, generated_message_bytes(acceptedBytes), offered)
 ```
 
-Only after `write()` copies an accepted prefix does the client advance the
-per-client `writeChunkOffset` and message offset by that count. An unchanged
-offset is retained after would-block or an error.
+The bytes are regenerated from `acceptedBytes` on each attempt. Only a
+positive `write()` result advances that offset, by exactly the returned count.
+Thus would-block leaves the next byte unchanged, and a short write retries
+only the unaccepted suffix. `ECHO_WRITE_IO` records requested and accepted
+counts for test evidence.
 
 The Project 4 client reads echoed data in 7-byte prefixes. The server reads
 input in 19-byte prefixes. No transport or socket function assumes that a write
@@ -214,6 +213,9 @@ The fairness policy is round-robin. On each pass:
 4. Read at most 7 or 19 bytes for a consumer.
 5. Visit client descriptors and attempt one bounded write and one bounded read.
 6. Return after would-block instead of retrying the entire operation.
+
+The Project 4 scenario A test checks an observed positive short write and read,
+and verifies that the paused connection's receive buffer reaches 128 bytes.
 
 An application timer is never used to busy-wait inside `accept()`.
 `sendReady(fd)` and `dataReceived(fd)` are notifications that an operation may
@@ -336,8 +338,10 @@ For every scenario, the log must show:
 
 At least one transfer uses offered writes of up to 31 bytes and read capacities
 of 7 or 19 bytes. The test retains a partial-write suffix and uses read prefixes
-that cross message chunks. A forced constrained send case may be used instead
-of depending on a naturally occurring partial write.
+that cross message chunks. Scenario A logs requested and accepted write counts,
+and logs each read capacity and returned prefix. It verifies a positive short
+write, a positive short read, and a paused receive buffer reaching its
+128-byte capacity.
 
 One scenario pauses reads on an accepted server socket for enough simulated
 time for its receive buffer to fill. The other accepted connection must continue

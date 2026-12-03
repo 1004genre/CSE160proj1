@@ -75,6 +75,41 @@ def verify_interleaving(log, clients):
             "The connections did not both make progress before either completed")
 
 
+def verify_partial_io_and_pause_fill(log, paused):
+    client, source_port, server, dest_port, unused_tag = paused
+    client_write = re.compile(
+        r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
+        r"event=ECHO_WRITE_IO requested=(\d+) accepted=(\d+)".format(
+            client, source_port, server, dest_port))
+    partial_write = False
+    for requested, accepted in client_write.findall(log):
+        if 0 < int(accepted) < int(requested):
+            partial_write = True
+            break
+    if not partial_write:
+        raise RuntimeError(
+            "Scenario A did not observe a positive partial write for "
+            "{0}:{1}".format(client, source_port))
+
+    server_read = re.compile(
+        r"node={2} fd=\d+ conn={2}:{3}->{0}:{1} "
+        r"event=ECHO_READ_IO capacity=(\d+) read=(\d+)".format(
+            client, source_port, server, dest_port))
+    if not any(0 < int(read) < int(capacity)
+               for capacity, read in server_read.findall(log)):
+        raise RuntimeError(
+            "Scenario A did not observe a positive partial read for "
+            "{0}:{1}".format(client, source_port))
+
+    full_buffer = re.compile(
+        r"node={0} conn=\d+ {0}:{1}<-{2}:{3} event=DATA_ACCEPT "
+        r".*buffered=128(?:\s|$)".format(server, dest_port, client, source_port))
+    if not full_buffer.search(log):
+        raise RuntimeError(
+            "Scenario A paused receive buffer did not reach 128 bytes for "
+            "{0}:{1}".format(client, source_port))
+
+
 def run_scenario(name, pause_first):
     scenario = SCENARIOS[name]
     log_name = "project4-scenario-{0}.log".format(name.lower())
@@ -151,6 +186,7 @@ def run_scenario(name, pause_first):
         log = read_log(runner.logPath)
         verify_interleaving(log, scenario["clients"])
         if name == "A":
+            verify_partial_io_and_pause_fill(log, paused)
             accepted = re.findall(
                 r"node=3 fd=(\d+) conn=3:41->1:(?:10|11) "
                 r"event=STREAM_ACCEPTED", log)
