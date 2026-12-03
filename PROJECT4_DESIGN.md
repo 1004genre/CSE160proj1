@@ -29,8 +29,8 @@ fixed `LISTEN_BACKLOG = 2` limit across handshaking and completed-but-unaccepted
 connections. Accepted descriptors inherit the listener's endpoint and are
 never passed to `bind()` again.
 
-The project will not add an on-wire socket header. A connection remains
-identified by `(localAddr, localPort, remoteAddr, remotePort)`.
+The wire format has no socket header. Each connection is identified by
+`(localAddr, localPort, remoteAddr, remotePort)`.
 
 ## 2. Socket identity and capacities
 
@@ -298,11 +298,11 @@ requests. `cmdSocketApiValidation(node)` is a simulator-only test control
 The older `echoServer(node, listenPort)` and `echoClient(...)` operations
 remain compatible; the latter starts the client immediately.
 
-Calls to `cmdStreamClient()` twice on one node must create separate descriptor
-and producer/checker records. A call to `cmdStreamStart()` never blocks the simulation. Start commands are
-issued only after both required handshakes have established. The test driver
-keeps command packets distinct until their scheduled delivery, so back-to-back
-commands cannot overwrite one another.
+Each `cmdStreamClient()` call creates an independent descriptor and
+producer/checker record, including when two clients run on the same node.
+`cmdStreamStart()` returns immediately; the scenarios issue it only after both
+handshakes have completed. The test driver keeps command packets distinct
+until delivery, so back-to-back commands do not overwrite one another.
 
 ## 9. Required concurrency scenarios
 
@@ -313,10 +313,9 @@ The stable core topology is four nodes:
 - bidirectional link 2--4
 - no 1--3 or 1--4 direct link
 
-Neighbor discovery and DV route convergence run before sockets. `ping` must
-succeed from every client node to every required server node. The runnable
-drivers issue and verify these pings before creating sockets, then check
-node 2's forwarding log for the stream data in both directions.
+The drivers wait for neighbor discovery and distance-vector convergence, then
+verify `ping` between each client/server node pair before creating sockets.
+They also check node 2's forwarding log for stream data in both directions.
 
 | Scenario | Client endpoints | Server endpoints |
 |---|---|---|
@@ -329,10 +328,10 @@ Scenario B uses one client node and two independent listeners.
 Scenario C intentionally reuses port 10 on nodes 1 and 4 to verify tuple
 lookup.
 
-Each scenario establishes both connections before starts. The test records
-interleaved progress, for example client and server write/read events from both
-tuples before either transfer reaches completion. Opening a second idle
-connection after completing the first is not sufficient.
+Each scenario establishes both connections before starting either transfer.
+The test records interleaved progress, such as writes and reads from both
+tuples before either transfer completes. A second idle connection after the
+first transfer finishes would not demonstrate concurrency.
 
 Scenario D verifies close isolation on node 3's listener: clients 1:10 and
 1:11 complete their first messages, client 1:11 closes, and client 1:10 sends
@@ -340,11 +339,11 @@ a second 32-byte message without closing. A replacement client then connects
 while 1:10 is still open; the listener accepts it using the descriptor freed
 by 1:11. Finally, 1:10 closes gracefully after both messages.
 
-## 10. Validation plan
+## 10. Validation and evidence
 
 ### Functional evidence
 
-For every scenario, the log must show:
+Before reporting success, each scenario driver checks:
 
 - successful pre-socket route pings for each client/server node pair
 - both `connectionEstablished` events
@@ -354,28 +353,25 @@ For every scenario, the log must show:
 - successful close or explicit graceful-close completion
 - data following a multi-hop route
 
-At least one transfer uses offered writes of up to 31 bytes and read capacities
-of 7 or 19 bytes. The test retains a partial-write suffix and uses read prefixes
-that cross message chunks. Scenario A logs requested and accepted write counts,
-and logs each read capacity and returned prefix. It verifies a positive short
-write, a positive short read, and a paused receive buffer reaching its
-128-byte capacity.
+Scenario A offers writes of up to 31 bytes and reads with 7- or 19-byte
+capacities. It checks that a partial-write suffix is retained, observes a
+positive short write and read, and confirms the paused receive buffer reaches
+128 bytes.
 
-One scenario pauses reads on an accepted server socket for enough simulated
-time for its receive buffer to fill. The other accepted connection must continue
-to transfer and complete during that interval. The paused consumer is then
-resumed and must finish with exact bytes and no mismatch.
+In Scenario A, reads are paused on one accepted server socket until its receive
+buffer fills. The other connection continues transferring and completes; after
+the paused consumer resumes, it also completes with the expected bytes.
 
-Scenario D verifies close isolation by keeping one connection open after its
-256-byte echo, closing the other, and exchanging a second short
-newline-terminated message on the still-open socket. It also checks that the
-listener remains available and reuses the released accepted descriptor.
+Scenario D keeps one connection open after its 256-byte echo, closes the other,
+and exchanges a second short newline-terminated message on the still-open
+socket. It checks that the listener remains available and reuses the released
+accepted descriptor.
 
 ### Error and capacity evidence
 
-`tests/project4/api_validation.py` runs the API probes on the listening node
-and over one established stream. A simulator command triggers local API calls;
-it adds no socket or application protocol to the wire. The test verifies:
+`tests/project4/api_validation.py` runs API probes on the listening node and
+over an established stream. A simulator command triggers local API calls; it
+adds no socket or application protocol to the wire. The test checks:
 
 - `accept()` returns would-block immediately before a handshake completes
 - `read()` returns would-block on an open, empty connection
@@ -385,108 +381,26 @@ it adds no socket or application protocol to the wire. The test verifies:
 - `socket()` reports no resources when all descriptor-table entries are used
 - closing or releasing one descriptor does not invalidate the listener or peers
 
-The close-isolation case also proves listener survival and descriptor reuse;
+The close-isolation case also checks listener survival and descriptor reuse;
 its log is `logs/project4-close-isolation.log`.
 
 ### Example log convention
 
-Each log line includes simulated time and an endpoint tuple or connection tag.
-Suggested lines:
+Connection log lines include simulated time, node, descriptor, and endpoint
+tuple. Local API checks identify the node and check name. For example:
 
 ```text
-node=3 fd=2 conn=3:41->1:10 event=ACCEPT
-node=1 fd=1 conn=1:10->3:41 event=WRITE requested=31 accepted=9
-node=3 fd=2 conn=3:41->1:10 event=READ count=7
+node=3 fd=2 conn=3:41->1:10 event=STREAM_ACCEPTED
+node=1 fd=1 conn=1:10->3:41 event=ECHO_WRITE_IO requested=31 accepted=9
+node=3 fd=2 conn=3:41->1:10 event=ECHO_READ_IO capacity=19 read=7
 node=1 fd=1 conn=1:10->3:41 event=ECHO_CLIENT_SUMMARY sent=256 acked=256 echoed=256 mismatches=0 result=OK
 node=3 fd=2 conn=3:41->1:10 event=ECHO_SERVER_SUMMARY received=256 echoed=256 result=OK
+node=3 event=SOCKET_API_CHECK check=accept-would-block result=PASS actual=-7 expected=-7
 ```
 
-The application and transport channels should separately distinguish:
+The application and transport channels separately distinguish:
 
 - bytes copied/accepted by `write()`
 - bytes acknowledged by transport
 - bytes consumed by `read()`
 - bytes echoed back
-
-## 11. Discussion questions and code-based answers
-
-1. **Why does a listening socket remain separate from the descriptors returned
-   by `accept()`? How can two accepted sockets have the same local port without
-   receiving each other's data? Explain how your implementation records a
-   completed connection that has not yet been accepted.**
-
-   On an incoming SYN, the transport allocates a child record with the listener
-   reference and the full local/remote endpoint tuple. `accept()` returns that
-   record's descriptor and marks it accepted; it does not replace the listener.
-   The pending count includes handshaking and established-but-unaccepted
-   records. Incoming packets are matched by the complete node/port tuple, so
-   distinct peers sharing server port 41 remain separate.
-   See [`findConnection()`](lib/modules/TransportP.nc#L249),
-   [`pendingAcceptCount()`](lib/modules/TransportP.nc#L277),
-   [`accept()`](lib/modules/TransportP.nc#L832), and the
-   [SYN allocation path](lib/modules/TransportP.nc#L1032).
-
-2. **Why can transferring a 256-byte application message require several
-   writes, packets, and reads? Describe how your application advances after a
-   partial write and recognizes a message spanning multiple reads.**
-
-   The application offers at most 31 bytes per service pass; the transport
-   copies only the prefix that fits its 128-byte send buffer and each packet
-   carries at most 14 data bytes. The client advances `acceptedBytes` only by
-   the positive count returned from `write()`, then validates each returned
-   read prefix against its per-connection message offset and final LF.
-   See [`TCP_DATA_SIZE`](includes/tcp.h#L7),
-   [`Transport.write()`](lib/modules/TransportP.nc#L870),
-   [`Transport.read()`](lib/modules/TransportP.nc#L902),
-   [`echoMessageByte()`](Project4Node.nc#L119), and
-   [`serviceEchoClient()`](Project4Node.nc#L415).
-
-3. **How does your interface distinguish would-block, EOF, and a failed
-   connection? What would go wrong if an empty receive buffer were always
-   treated as EOF?**
-
-   Named results distinguish would-block and connection errors; a positive-
-   capacity read returns EOF only when the receive buffer is empty and the peer
-   FIN has arrived. A zero-capacity read returns zero without implying EOF.
-   Treating an open, temporarily empty buffer as EOF would stop the client from
-   waiting for later segments and truncate valid streams. The API test checks
-   both open-empty would-block and post-close EOF.
-   See [socket result codes](includes/socket.h#L46),
-   [`Transport.read()`](lib/modules/TransportP.nc#L902),
-   [connection-failure signaling](lib/interfaces/Transport.nc#L25), and
-   [the would-block and EOF API assertions](tests/project4/api_validation.py#L53)
-   and [the EOF wait](tests/project4/api_validation.py#L64).
-
-4. **Explain how a slow consumer or a closing connection is isolated from
-   another connection on the same node. Identify one design choice that
-   simplified your implementation.**
-
-   Each accepted connection has its own transport buffers and application
-   record. Pausing reads sets the flag on only the selected accepted record;
-   the periodic timer still scans and services other active descriptors.
-   Closing one accepted record does not close its listener or its peers. The
-   simplifying design choice is table-scanning acceptance: `accept()` scans
-   the small fixed table and marks one established child as accepted instead
-   of maintaining a separate ready queue.
-   See [`test_connection_t`](Project4Node.nc#L38),
-   [`ConsumerTimer.fired()`](Project4Node.nc#L504),
-   [`Transport.close()`](lib/modules/TransportP.nc#L951),
-   [Scenario A's pause/fill check](tests/project4/scenario_a.py#L13), and
-   [Scenario D's close](tests/project4/scenario_d.py#L59) and
-   [second-message transfer](tests/project4/scenario_d.py#L77).
-
-## 12. Submission contents
-
-The source documentation includes:
-
-- cumulative source and build files needed to reproduce the implementation
-- socket and echo client/server implementation
-- `README.md` with signatures, result conventions, capacities, backlog limit,
-  exact message construction, topology/noise inputs, command sequences, and
-  concise validation results
-- discussion answers tied to the implementation with source links
-
-The assignment additionally requires a one-page design PDF and discussion
-answers in PDF. Those submission PDFs are not present in this workspace and
-must be exported or attached before submission. The assignment defines no
-additional extra-credit item for Project 4.

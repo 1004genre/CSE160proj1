@@ -235,9 +235,8 @@ with the submission.
 `TestSim.injectRoutedPing` compensates for its test packet being delivered to
 the source as a received frame, so the source does not consume an extra TTL
 relative to the requested value. Project 4's design and discussion source is
-`PROJECT4_DESIGN.md`. The assignment also requires a one-page design PDF and
-discussion answers in PDF; those submission PDFs are not present in this
-workspace yet.
+[`PROJECT4_DESIGN.md`](PROJECT4_DESIGN.md) and
+[`PROJECT4_DISCUSSION.md`](PROJECT4_DISCUSSION.md).
 
 # Project 3 mid-review: reliable transport
 
@@ -258,11 +257,17 @@ closes, drops one reopening update, and verifies probe recovery without buffer
 overflow. It also verifies the bytes and cleanup.
 Detailed output is saved to `logs/project3-mid-review.log`.
 
-# Project 4: stream-socket text echo
+# Project 4: stream sockets and concurrent connections
 
-Project 4 uses a separate `Project4C`/`Project4Node` application configuration;
-the Project 3 build remains `Project3C`/`Project3Node`.
-Build and run the two-client, 256-byte text-echo check with:
+Project 4 runs as the separate [`Project4C`](Project4C.nc) and
+[`Project4Node`](Project4Node.nc) application; Project 3 keeps its own
+`Project3C`/`Project3Node` configuration. The echo application uses the
+[`Transport` socket API](lib/interfaces/Transport.nc) for stream reads and
+writes. `Project4Node` holds per-connection message and echo state, while
+[`TransportP`](lib/modules/TransportP.nc) handles tuple lookup, buffers,
+handshakes, retransmission, and close.
+
+Build `Project4C` and run the two-client, 256-byte text-echo test:
 
 ```sh
 make micaz sim COMPONENT=Project4C
@@ -313,10 +318,10 @@ required client/server routes before starting sockets and checks forwarding
 evidence for the actual stream data. Use `--scenario A`, `B`, `C`, or `D` to
 run one concurrency case through the convenience runner.
 
-### Project 4 interface and submission details
+### Current interface and design
 
 The application uses the `Transport` socket API rather than accessing TCP
-buffers directly. Its operations are `socket() -> socket_t`,
+buffers directly. The API provides `socket() -> socket_t`,
 `bind(socket_t, socket_addr_t *) -> socket_result_t`,
 `listen(socket_t) -> socket_result_t`,
 `accept(socket_t, socket_t *) -> socket_result_t`,
@@ -348,7 +353,7 @@ uppercase hexadecimal), 244 printable body bytes generated as
 and one LF byte at offset 255. Scenario D sends an additional 32-byte message
 on its still-open stream; its LF is at offset 31.
 
-The three required endpoint arrangements are:
+The three required concurrency arrangements are:
 
 | Scenario | Client endpoints | Server endpoints |
 |---|---|---|
@@ -356,15 +361,14 @@ The three required endpoint arrangements are:
 | B | 1:10 and 1:11 | 3:41 and 4:41 |
 | C | 1:10 and 4:10 | 3:41 for both |
 
-The four-node scenarios use `topo/project4_branch.topo` and
+Scenarios A–D use `topo/project4_branch.topo` and
 `noise/no_noise.txt` by default: bidirectional links 1-2, 2-3, and 2-4, with
 node 2 forwarding. The standalone text echo uses
 `topo/p3_midreview.topo` with the same noise input. Run the build and scenario
 commands above from the repository root in the TinyOS/TOSSIM environment.
 
-Latest reported TOSSIM results: `api_validation.py` and `text_echo.py` passed;
-scenarios A, B, C, and D all passed through
-`concurrent_streams.py --scenario all`. Their detailed logs are listed above.
+The latest TOSSIM run passed `api_validation.py`, `text_echo.py`, and all four
+concurrency scenarios. Their detailed logs are listed above.
 
 Run the final-size sliding-window baseline with:
 
@@ -423,6 +427,7 @@ progress events; it prints one consumer summary per read chunk, never one line
 per byte. The `routing` channel is enabled independently for network diagnosis.
 Pass `--transport-debug` to add the more verbose legacy transport channel while
 keeping the concise TGen event stream visible.
+
 The producer uses only a bounded 128-byte scratch buffer, advances its offset
 by locally accepted bytes, and regenerates byte `k` as `k % 256`; a 300-byte run
 therefore repeats 0 through 43 after 0 through 255. Accepted, acknowledged,
