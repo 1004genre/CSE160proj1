@@ -348,6 +348,13 @@ implementation {
                                             uint16_t serverAddress,
                                             uint8_t sourcePort,
                                             uint8_t destinationPort) {}
+   event void CommandHandler.setStreamClient(uint16_t clientAddress,
+                                             uint16_t serverAddress,
+                                             uint8_t sourcePort,
+                                             uint8_t destinationPort,
+                                             uint8_t tag) {}
+   event void CommandHandler.startStreamClient(uint16_t clientAddress,
+                                               uint8_t sourcePort) {}
 
    event void CommandHandler.setTestServer(uint16_t address,
                                            uint8_t listenPort) {

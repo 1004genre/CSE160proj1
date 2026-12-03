@@ -145,9 +145,9 @@ Only after `write()` copies an accepted prefix does the client advance the
 per-client `writeChunkOffset` and message offset by that count. An unchanged
 offset is retained after would-block or an error.
 
-The test cases may offer chunks of another size without changing stream
-semantics. No transport or socket function assumes that a write is also a
-message boundary.
+The Project 4 client reads echoed data in 7-byte prefixes. The server reads
+input in 19-byte prefixes. No transport or socket function assumes that a write
+is also a message boundary.
 
 ### Server reads and echo writes
 
@@ -276,20 +276,22 @@ mechanism and exposes the following logical operations:
 | Operation | Payload/configuration |
 |---|---|
 | `cmdStreamServer(node, port)` | Creates, binds, and listens on a server socket. |
-| `cmdStreamClient(node, localPort, serverNode, serverPort, tag)` | Creates/binds a client and prepares an independent 256-byte producer/checker. |
+| `cmdStreamClient(node, localPort, serverNode, serverPort, tag)` | Creates/binds a client and prepares an independent 256-byte producer/checker. `tag` is a one-byte log label and is not sent in the message. |
 | `cmdStreamStart(node, localPort)` | Releases the prepared client after its connection has established. |
 | `cmdStreamConsumerPause(node, listenPort, remoteNode, remotePort)` | Pauses reads for one accepted socket tuple. |
 | `cmdStreamConsumerResume(node, listenPort, remoteNode, remotePort)` | Resumes reads for that tuple. |
 
-The `TestSim.py` equivalents or command IDs will be documented in `README.md`.
-The existing `echoServer(node, listenPort)` and `echoClient(...)` operations
-may remain as compatible wrappers while the implementation migrates to the
-named Project 4 commands.
+These operations are available on `Project4Run` and `TestSim`. Command IDs 16,
+17, and 18 carry the server, prepared-client, and client-start requests.
+Pause/resume reuse the tuple-addressed Project 3 test commands (IDs 11 and 12).
+The older `echoServer(node, listenPort)` and `echoClient(...)` operations
+remain compatible; the latter starts the client immediately.
 
 Calls to `cmdStreamClient()` twice on one node must create separate descriptor
-and producer/checker records. A call to `cmdStreamStart()` never blocks the
-simulation. Start commands are issued only after both required handshakes have
-established.
+and producer/checker records. A call to `cmdStreamStart()` never blocks the simulation. Start commands are
+issued only after both required handshakes have established. The test driver
+keeps command packets distinct until their scheduled delivery, so back-to-back
+commands cannot overwrite one another.
 
 ## 9. Required concurrency scenarios
 

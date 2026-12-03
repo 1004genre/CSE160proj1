@@ -140,6 +140,25 @@ implementation{
                     buff[4], buff[5]);
                 break;
 
+            case CMD_STREAM_SERVER:
+                dbg(COMMAND_CHANNEL, "Command Type: Project 4 stream server\n");
+                signal CommandHandler.setEchoServer(readNetwork16(buff),
+                                                    buff[2]);
+                break;
+
+            case CMD_STREAM_CLIENT:
+                dbg(COMMAND_CHANNEL, "Command Type: Project 4 stream client\n");
+                signal CommandHandler.setStreamClient(
+                    readNetwork16(buff), readNetwork16(&buff[2]),
+                    buff[4], buff[5], buff[6]);
+                break;
+
+            case CMD_STREAM_START:
+                dbg(COMMAND_CHANNEL, "Command Type: Project 4 stream start\n");
+                signal CommandHandler.startStreamClient(
+                    readNetwork16(buff), buff[2]);
+                break;
+
             default:
                 dbg(COMMAND_CHANNEL, "CMD_ERROR: \"%d\" does not match any known commands.\n", msg->id);
                 break;

@@ -40,11 +40,22 @@ def main():
         sim.addChannel(channel, output)
 
     sim.runTime(30)
-    sim.echoServer(3, 80)
+    sim.cmdStreamServer(3, 80)
     sim.runTime(1)
-    sim.echoClient(1, 3, 81, 80)
+    sim.cmdStreamClient(1, 81, 3, 80, 1)
     sim.runTime(1)
-    sim.echoClient(2, 3, 82, 80)
+    sim.cmdStreamClient(2, 82, 3, 80, 2)
+
+    for client, port, tag in ((1, 81, 1), (2, 82, 2)):
+        wait_for(
+            sim, output, log_path,
+            r"node={0} fd=\d+ conn={0}:{1}->3:80 "
+            r"event=STREAM_ESTABLISHED tag={2}".format(client, port, tag),
+            30, "client {0}:{1} did not establish".format(client, port))
+
+    sim.cmdStreamStart(1, 81)
+    sim.runTime(1)
+    sim.cmdStreamStart(2, 82)
 
     for client, port in ((1, 81), (2, 82)):
         wait_for(

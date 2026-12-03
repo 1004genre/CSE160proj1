@@ -272,6 +272,20 @@ listener on node 3 port 80, and checks clients 1:81 and 2:82 for exact echoed
 bytes and successful connection cleanup. Its log is
 `logs/project4-text-echo.log`.
 
+Run the four-node concurrency scenarios and pause/resume exercise with:
+
+```sh
+python2 tests/project4/concurrent_streams.py --scenario all
+```
+
+The driver covers same-listener clients (A), two server listeners (B), and
+same-source-port clients on separate nodes (C). Scenario A pauses one accepted
+consumer while the other connection completes. With `--scenario all`, each
+case runs in a fresh Python process so TOSSIM state from one simulation cannot
+interfere with the next. Logs are written separately to
+`logs/project4-scenario-a.log`, `logs/project4-scenario-b.log`, and
+`logs/project4-scenario-c.log`. Use `--scenario A`, `B`, or `C` to run one case.
+
 Run the final-size sliding-window baseline with:
 
 ```sh

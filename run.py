@@ -99,6 +99,63 @@ class Project3Run(object):
         return expected
 
 
+class Project4Run(object):
+    def __init__(self, topology="project4_branch.topo", noise="no_noise.txt",
+                 logName="project4-streams.log", seed=1,
+                 transportDebug=False):
+        self.sim = TestSim(seed)
+        log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        if not os.path.isdir(log_dir):
+            os.makedirs(log_dir)
+        self.logPath = os.path.join(log_dir, logName)
+        self.output = open(self.logPath, "w")
+        self.sim.loadTopo(topology)
+        self.sim.loadNoise(noise)
+        self.sim.bootAll()
+        channels = [self.sim.COMMAND_CHANNEL, self.sim.ROUTING_CHANNEL,
+                    self.sim.PROJECT3_TGEN_CHANNEL,
+                    self.sim.PROJECT4_APP_CHANNEL]
+        if transportDebug:
+            channels.append(self.sim.TRANSPORT_CHANNEL)
+        for channel in channels:
+            self.sim.addChannel(channel, self.output)
+        self.runTime(30)
+
+    def runTime(self, seconds):
+        self.sim.runTime(seconds)
+        self.output.flush()
+
+    def cmdStreamServer(self, serverAddress, listenPort):
+        self.sim.cmdStreamServer(serverAddress, listenPort)
+        self.runTime(1)
+
+    def cmdStreamClient(self, clientAddress, sourcePort, serverAddress,
+                        destinationPort, tag):
+        self.sim.cmdStreamClient(clientAddress, sourcePort, serverAddress,
+                                 destinationPort, tag)
+        self.runTime(1)
+
+    def cmdStreamStart(self, clientAddress, sourcePort):
+        self.sim.cmdStreamStart(clientAddress, sourcePort)
+        self.runTime(1)
+
+    def cmdStreamConsumerPause(self, serverAddress, listenPort,
+                               clientAddress, sourcePort):
+        self.sim.cmdStreamConsumerPause(serverAddress, listenPort,
+                                        clientAddress, sourcePort)
+        self.runTime(1)
+
+    def cmdStreamConsumerResume(self, serverAddress, listenPort,
+                                clientAddress, sourcePort):
+        self.sim.cmdStreamConsumerResume(serverAddress, listenPort,
+                                         clientAddress, sourcePort)
+        self.runTime(1)
+
+    def close(self):
+        if not self.output.closed:
+            self.output.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the Project 3 TOSSIM demo")
     parser.add_argument("--topology", default="p3_midreview.topo")

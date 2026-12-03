@@ -20,6 +20,9 @@ class TestSim:
     CMD_TEST_TRANSPORT_DROP = 13
     CMD_ECHO_SERVER = 14
     CMD_ECHO_CLIENT = 15
+    CMD_STREAM_SERVER = 16
+    CMD_STREAM_CLIENT = 17
+    CMD_STREAM_START = 18
     TEST_DROP_ANY_DATA = 254
     TEST_DROP_SEQUENCE = 0
     TEST_DROP_ACKNOWLEDGMENT = 1
@@ -45,6 +48,7 @@ class TestSim:
         self.msg = CommandMsg()
         self.pkt = self.t.newPacket()
         self.pkt.setType(self.msg.get_amType())
+        self.pendingCommandPackets = []
 
     def loadTopo(self, topoFile):
         print 'Creating Topo!'
@@ -103,6 +107,7 @@ class TestSim:
     def run(self, ticks):
         for unused in range(ticks):
             self.t.runNextEvent()
+        self._releaseDeliveredCommandPackets()
 
     # Advance in simulated seconds rather than counting a fixed number of events.
     def runTime(self, seconds):
@@ -112,6 +117,7 @@ class TestSim:
                 raise RuntimeError(
                     'TOSSIM has no pending events before the requested '
                     'simulated-time deadline')
+        self._releaseDeliveredCommandPackets()
 
     def removeLink(self, source, destination):
         self.r.remove(source, destination)
@@ -128,9 +134,19 @@ class TestSim:
         self.msg.set_dest(destination)
         self.msg.set_id(commandID)
         self.msg.setString_payload(payloadString)
-        self.pkt.setData(self.msg.data)
-        self.pkt.setDestination(destination)
-        self.pkt.deliver(destination, self.t.time() + 5)
+        packet = self.t.newPacket()
+        packet.setType(self.msg.get_amType())
+        packet.setData(self.msg.data)
+        packet.setDestination(destination)
+        deliver_at = self.t.time() + 5
+        packet.deliver(destination, deliver_at)
+        self.pendingCommandPackets.append((deliver_at, packet))
+        self.pkt = packet
+
+    def _releaseDeliveredCommandPackets(self):
+        now = self.t.time()
+        self.pendingCommandPackets = [
+            item for item in self.pendingCommandPackets if item[0] > now]
 
     def ping(self, source, destination, message):
         self.sendCMD(self.CMD_PING, source, '{0}{1}'.format(chr(destination), message))
@@ -163,6 +179,29 @@ class TestSim:
                    self._encode16(serverAddress) +
                    chr(sourcePort) + chr(destinationPort))
         self.sendCMD(self.CMD_ECHO_CLIENT, clientAddress, payload)
+
+    def cmdStreamServer(self, serverAddress, listenPort):
+        if not 1 <= listenPort <= 255:
+            raise ValueError('Stream listen port must be between 1 and 255')
+        payload = self._encode16(serverAddress) + chr(listenPort)
+        self.sendCMD(self.CMD_STREAM_SERVER, serverAddress, payload)
+
+    def cmdStreamClient(self, clientAddress, sourcePort, serverAddress,
+                        destinationPort, tag):
+        if not 1 <= sourcePort <= 255 or not 1 <= destinationPort <= 255:
+            raise ValueError('Stream ports must be between 1 and 255')
+        if not 0 <= tag <= 255:
+            raise ValueError('Stream tag must fit in one byte')
+        payload = (self._encode16(clientAddress) +
+                   self._encode16(serverAddress) +
+                   chr(sourcePort) + chr(destinationPort) + chr(tag))
+        self.sendCMD(self.CMD_STREAM_CLIENT, clientAddress, payload)
+
+    def cmdStreamStart(self, clientAddress, sourcePort):
+        if not 1 <= sourcePort <= 255:
+            raise ValueError('Stream source port must be between 1 and 255')
+        payload = self._encode16(clientAddress) + chr(sourcePort)
+        self.sendCMD(self.CMD_STREAM_START, clientAddress, payload)
 
     def testClient(self, clientAddress, serverAddress, sourcePort,
                    destinationPort, transferBytes):
@@ -201,6 +240,16 @@ class TestSim:
         payload = (self._encode16(serverAddress) + chr(listenPort) +
                    self._encode16(clientAddress) + chr(sourcePort))
         self.sendCMD(self.CMD_TEST_CONSUMER_RESUME, serverAddress, payload)
+
+    def cmdStreamConsumerPause(self, serverAddress, listenPort, clientAddress,
+                               sourcePort):
+        self.pauseTestConsumer(serverAddress, listenPort, clientAddress,
+                               sourcePort)
+
+    def cmdStreamConsumerResume(self, serverAddress, listenPort, clientAddress,
+                                sourcePort):
+        self.resumeTestConsumer(serverAddress, listenPort, clientAddress,
+                                sourcePort)
 
     # Configure one intermediate-node drop by connection tuple and sequence field.
     def dropTransportPacket(self, nodeAddress, sourceAddress,

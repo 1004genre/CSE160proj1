@@ -123,6 +123,19 @@ implementation {
       uint8_t kind, uint8_t field, uint16_t value, uint16_t occurrence) {}
    event void CommandHandler.setAppServer() {}
    event void CommandHandler.setAppClient() {}
+   event void CommandHandler.setEchoServer(uint16_t serverAddress,
+                                           uint8_t listenPort) {}
+   event void CommandHandler.setEchoClient(uint16_t clientAddress,
+                                           uint16_t serverAddress,
+                                           uint8_t sourcePort,
+                                           uint8_t destinationPort) {}
+   event void CommandHandler.setStreamClient(uint16_t clientAddress,
+                                             uint16_t serverAddress,
+                                             uint8_t sourcePort,
+                                             uint8_t destinationPort,
+                                             uint8_t tag) {}
+   event void CommandHandler.startStreamClient(uint16_t clientAddress,
+                                               uint8_t sourcePort) {}
 
    // Deliver locally or forward a unicast packet with TTL and route checks.
    void processRouted(pack *p) {

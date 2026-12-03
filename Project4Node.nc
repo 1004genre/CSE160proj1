@@ -25,6 +25,9 @@ implementation {
       TCP_CONSUMER_INTERVAL_MS = 500,
       PROJECT4_ECHO_MESSAGE_LENGTH = 256,
       PROJECT4_ECHO_CHUNK_SIZE = 32,
+      PROJECT4_ECHO_WRITE_CHUNK_SIZE = 31,
+      PROJECT4_ECHO_SERVER_READ_SIZE = 19,
+      PROJECT4_ECHO_CLIENT_READ_SIZE = 7,
       TCP_TEST_DROP_ANY_DATA = 254,
       TCP_TEST_DROP_SEQ = 0,
       TCP_TEST_DROP_ACK = 1
@@ -42,6 +45,7 @@ implementation {
       bool closeRequested;
       bool closeStarted;
       bool echoMode;
+      bool streamStarted;
       bool echoNewlineSeen;
       bool echoFailed;
       uint16_t localAddress;
@@ -50,6 +54,7 @@ implementation {
       uint8_t localPort;
       uint8_t remotePort;
       uint8_t echoSourcePort;
+      uint8_t streamTag;
       uint16_t requestedBytes;
       uint16_t acceptedBytes;
       uint16_t acknowledgedBytes;
@@ -308,8 +313,9 @@ implementation {
          record->echoPendingLength = 0;
       }
 
+      if (record->consumerPaused) return;
       amount = call Transport.read(fd, record->echoPending,
-                                   PROJECT4_ECHO_CHUNK_SIZE);
+                                   PROJECT4_ECHO_SERVER_READ_SIZE);
       if (amount <= 0) return;
       oldCount = record->consumedBytes;
       record->consumedBytes += amount;
@@ -346,7 +352,8 @@ implementation {
 
    void serviceEchoClient(socket_t fd) {
       test_connection_t *record = testConnection(fd);
-      uint8_t data[PROJECT4_ECHO_CHUNK_SIZE];
+      uint8_t data[PROJECT4_ECHO_WRITE_CHUNK_SIZE];
+      uint8_t echoed[PROJECT4_ECHO_CLIENT_READ_SIZE];
       uint16_t remaining;
       uint16_t offered;
       uint16_t startOffset;
@@ -355,12 +362,13 @@ implementation {
       int16_t result;
       int16_t amount;
       if (record == NULL || !record->isClient || !record->echoMode ||
-          !record->established || record->closeStarted) return;
+          !record->established || !record->streamStarted ||
+          record->closeStarted) return;
 
       if (record->acceptedBytes < PROJECT4_ECHO_MESSAGE_LENGTH) {
          remaining = PROJECT4_ECHO_MESSAGE_LENGTH - record->acceptedBytes;
-         offered = remaining < PROJECT4_ECHO_CHUNK_SIZE ?
-                   remaining : PROJECT4_ECHO_CHUNK_SIZE;
+         offered = remaining < PROJECT4_ECHO_WRITE_CHUNK_SIZE ?
+                   remaining : PROJECT4_ECHO_WRITE_CHUNK_SIZE;
          for (i = 0; i < offered; i++) {
             data[i] = echoMessageByte(record->echoSourceAddress,
                                       record->echoSourcePort,
@@ -375,17 +383,17 @@ implementation {
          }
       }
 
-      amount = call Transport.read(fd, data, sizeof(data));
+      amount = call Transport.read(fd, echoed, sizeof(echoed));
       if (amount > 0) {
          startOffset = record->consumedBytes;
          for (i = 0; i < amount; i++) {
             offset = startOffset + i;
             if (offset >= PROJECT4_ECHO_MESSAGE_LENGTH ||
-                data[i] != echoMessageByte(record->echoSourceAddress,
-                                           record->echoSourcePort, offset)) {
+                echoed[i] != echoMessageByte(record->echoSourceAddress,
+                                             record->echoSourcePort, offset)) {
                record->mismatches++;
             }
-            if (data[i] == 10) {
+            if (echoed[i] == 10) {
                if (record->echoNewlineSeen ||
                    offset != PROJECT4_ECHO_MESSAGE_LENGTH - 1) {
                   record->mismatches++;
@@ -596,12 +604,14 @@ implementation {
       dbg(PROJECT4_APP_CHANNEL,
           "t=%s node=%d fd=%d event=ECHO_LISTEN local=%d:%d\n",
           sim_time_string(), TOS_NODE_ID, fd, address, listenPort);
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d event=STREAM_SERVER_LISTEN local=%d:%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, address, listenPort);
    }
 
-   event void CommandHandler.setEchoClient(uint16_t clientAddress,
-                                            uint16_t serverAddress,
-                                            uint8_t sourcePort,
-                                            uint8_t destinationPort) {
+   void configureEchoClient(uint16_t clientAddress, uint16_t serverAddress,
+                             uint8_t sourcePort, uint8_t destinationPort,
+                             uint8_t tag, bool startImmediately) {
       socket_addr_t local;
       socket_addr_t remote;
       socket_t fd;
@@ -635,17 +645,25 @@ implementation {
       testConnections[fd].active = TRUE;
       testConnections[fd].isClient = TRUE;
       testConnections[fd].echoMode = TRUE;
+      testConnections[fd].streamStarted = startImmediately;
       testConnections[fd].localAddress = clientAddress;
       testConnections[fd].remoteAddress = serverAddress;
       testConnections[fd].localPort = sourcePort;
       testConnections[fd].remotePort = destinationPort;
       testConnections[fd].echoSourceAddress = clientAddress;
       testConnections[fd].echoSourcePort = sourcePort;
+      testConnections[fd].streamTag = tag;
       testConnections[fd].requestedBytes = PROJECT4_ECHO_MESSAGE_LENGTH;
       dbg(PROJECT4_APP_CHANNEL,
           "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CONNECT\n",
           sim_time_string(), TOS_NODE_ID, fd, clientAddress, sourcePort,
           serverAddress, destinationPort);
+      if (!startImmediately) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_CLIENT_PREPARED tag=%d\n",
+             sim_time_string(), TOS_NODE_ID, fd, clientAddress, sourcePort,
+             serverAddress, destinationPort, tag);
+      }
       if (call Transport.connect(fd, &remote) != SOCKET_OK) {
          clearTestConnection(fd);
          call Transport.release(fd);
@@ -653,6 +671,56 @@ implementation {
              "t=%s node=%d fd=%d event=ECHO_CLIENT_ERROR reason=connect-failed\n",
              sim_time_string(), TOS_NODE_ID, fd);
       }
+   }
+
+   event void CommandHandler.setEchoClient(uint16_t clientAddress,
+                                            uint16_t serverAddress,
+                                            uint8_t sourcePort,
+                                            uint8_t destinationPort) {
+      configureEchoClient(clientAddress, serverAddress, sourcePort,
+                          destinationPort, 0, TRUE);
+   }
+
+   event void CommandHandler.setStreamClient(uint16_t clientAddress,
+                                              uint16_t serverAddress,
+                                              uint8_t sourcePort,
+                                              uint8_t destinationPort,
+                                              uint8_t tag) {
+      configureEchoClient(clientAddress, serverAddress, sourcePort,
+                          destinationPort, tag, FALSE);
+   }
+
+   event void CommandHandler.startStreamClient(uint16_t clientAddress,
+                                                uint8_t sourcePort) {
+      socket_t fd;
+      test_connection_t *record = NULL;
+      if (clientAddress != TOS_NODE_ID || sourcePort == 0) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=STREAM_START_ERROR reason=invalid-endpoint\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
+         test_connection_t *candidate = testConnection(fd);
+         if (candidate != NULL && candidate->isClient &&
+             candidate->echoMode && candidate->localPort == sourcePort) {
+            record = candidate;
+            break;
+         }
+      }
+      if (record == NULL) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=STREAM_START_ERROR local=%d:%d reason=unknown-client\n",
+             sim_time_string(), TOS_NODE_ID, clientAddress, sourcePort);
+         return;
+      }
+      record->streamStarted = TRUE;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_START tag=%d established=%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+          record->localPort, record->remoteAddress, record->remotePort,
+          record->streamTag, record->established);
+      if (record->established) serviceEchoClient(fd);
    }
 
    event void CommandHandler.setTestClient(uint16_t clientAddress,
@@ -760,6 +828,12 @@ implementation {
       record->autoPause = FALSE;
       record->pauseTicks = 0;
       logTestProgress(fd, "CONSUMER_PAUSE");
+      if (record->echoMode) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=CONSUMER_PAUSE\n",
+             sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+             record->localPort, record->remoteAddress, record->remotePort);
+      }
       dbg(TRANSPORT_CHANNEL,
           "Node %d paused TCP consumer fd %d for %d:%d -> %d:%d\n",
           TOS_NODE_ID, fd, clientAddress, sourcePort, serverAddress, listenPort);
@@ -785,20 +859,37 @@ implementation {
       record->autoPause = FALSE;
       record->pauseTicks = 0;
       logTestProgress(fd, "CONSUMER_RESUME");
+      if (record->echoMode) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=CONSUMER_RESUME\n",
+             sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+             record->localPort, record->remoteAddress, record->remotePort);
+      }
       dbg(TRANSPORT_CHANNEL,
           "Node %d resumed TCP consumer fd %d for %d:%d -> %d:%d\n",
           TOS_NODE_ID, fd, clientAddress, sourcePort, serverAddress, listenPort);
-      consumeServerData(fd);
+      if (record->echoMode) serviceEchoServer(fd);
+      else consumeServerData(fd);
    }
 
    event void Transport.connectionEstablished(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       if (record != NULL && record->isClient) {
          record->established = TRUE;
+         if (record->echoMode) {
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_ESTABLISHED tag=%d\n",
+                sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+                record->localPort, record->remoteAddress, record->remotePort,
+                record->streamTag);
+         }
          dbg(TRANSPORT_CHANNEL,
              "Node %d TCP client fd %d established\n", TOS_NODE_ID, fd);
-         if (record->echoMode) serviceEchoClient(fd);
-         else queueClientData(fd);
+         if (record->echoMode) {
+            if (record->streamStarted) serviceEchoClient(fd);
+         } else {
+            queueClientData(fd);
+         }
       } else {
          socket_t accepted = SOCKET_NONE;
          socket_result_t acceptResult;
@@ -830,6 +921,10 @@ implementation {
                PROJECT4_ECHO_MESSAGE_LENGTH;
             testConnections[accepted].echoSourceAddress = remote.addr;
             testConnections[accepted].echoSourcePort = remote.port;
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_ACCEPTED\n",
+                sim_time_string(), TOS_NODE_ID, accepted,
+                local.addr, local.port, remote.addr, remote.port);
          } else {
             testConnections[accepted].consumerPaused = TRUE;
             // The built-in pause keeps the flow-control demo deterministic.
