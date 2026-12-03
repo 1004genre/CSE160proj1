@@ -6,3 +6,4 @@ build/*
 TOSSIM.py
 _TOSSIMmodule.so
 *.log
+*.pdf
