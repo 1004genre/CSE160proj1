@@ -256,6 +256,22 @@ closes, drops one reopening update, and verifies probe recovery without buffer
 overflow. It also verifies the bytes and cleanup.
 Detailed output is saved to `logs/project3-mid-review.log`.
 
+# Project 4: stream-socket text echo
+
+Project 4 uses a separate `Project4C`/`Project4Node` application configuration;
+the Project 3 build remains `Project3C`/`Project3Node`.
+Build and run the two-client, 256-byte text-echo check with:
+
+```sh
+make micaz sim COMPONENT=Project4C
+python2 tests/project4/text_echo.py
+```
+
+The test uses `topo/p3_midreview.topo` and `noise/no_noise.txt`, starts the
+listener on node 3 port 80, and checks clients 1:81 and 2:82 for exact echoed
+bytes and successful connection cleanup. Its log is
+`logs/project4-text-echo.log`.
+
 Run the final-size sliding-window baseline with:
 
 ```sh

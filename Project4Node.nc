@@ -1,0 +1,1093 @@
+#include <Timer.h>
+#include <string.h>
+#include "includes/command.h"
+#include "includes/packet.h"
+#include "includes/CommandMsg.h"
+#include "includes/channels.h"
+#include "includes/socket.h"
+
+module Project4Node {
+   uses interface Boot;
+   uses interface SplitControl as AMControl;
+   uses interface Receive;
+   uses interface AMPacket;
+   uses interface SimpleSend as Sender;
+   uses interface CommandHandler;
+   uses interface NeighborDiscovery;
+   uses interface DistanceVector;
+   uses interface Transport;
+   uses interface Timer<TMilli> as ConsumerTimer;
+   provides interface TransportNetwork;
+}
+implementation {
+   enum {
+      TCP_CONSUMER_PAUSE_MS = 8000,
+      TCP_CONSUMER_INTERVAL_MS = 500,
+      PROJECT4_ECHO_MESSAGE_LENGTH = 256,
+      PROJECT4_ECHO_CHUNK_SIZE = 32,
+      TCP_TEST_DROP_ANY_DATA = 254,
+      TCP_TEST_DROP_SEQ = 0,
+      TCP_TEST_DROP_ACK = 1
+   };
+
+   // Per-socket test state keeps concurrent producers and consumers independent.
+   typedef struct test_connection_t {
+      bool active;
+      bool isClient;
+      bool established;
+      bool consumerPaused;
+      bool autoPause;
+      bool sawZeroWindow;
+      bool dropNextWindowUpdate;
+      bool closeRequested;
+      bool closeStarted;
+      bool echoMode;
+      bool echoNewlineSeen;
+      bool echoFailed;
+      uint16_t localAddress;
+      uint16_t remoteAddress;
+      uint16_t echoSourceAddress;
+      uint8_t localPort;
+      uint8_t remotePort;
+      uint8_t echoSourcePort;
+      uint16_t requestedBytes;
+      uint16_t acceptedBytes;
+      uint16_t acknowledgedBytes;
+      uint16_t consumedBytes;
+      uint16_t mismatches;
+      uint16_t echoSentBytes;
+      uint8_t echoPendingLength;
+      uint8_t echoPendingOffset;
+      uint8_t echoPending[PROJECT4_ECHO_CHUNK_SIZE];
+      uint8_t pauseTicks;
+   } test_connection_t;
+
+   // One disabled-by-default test rule can discard a selected routed TCP packet.
+   typedef struct test_drop_rule_t {
+      bool active;
+      uint16_t sourceAddress;
+      uint16_t destinationAddress;
+      uint8_t sourcePort;
+      uint8_t destinationPort;
+      uint8_t kind;
+      uint8_t field;
+      uint16_t value;
+      uint16_t occurrence;
+      uint16_t matches;
+   } test_drop_rule_t;
+
+   uint16_t nextSequenceNumber = 0;
+   socket_t serverSocket = SOCKET_NONE;
+   bool serverEchoMode = FALSE;
+   test_connection_t testConnections[MAX_NUM_OF_SOCKETS];
+   test_drop_rule_t testDropRule;
+
+#ifndef TOSSIM
+   // Only the simulator has virtual time; keep hardware builds compilable.
+#define sim_time_string() "hardware"
+#endif
+
+   void makePack(pack *p, uint16_t src, uint16_t dest, uint8_t ttl,
+                 uint8_t protocol, uint16_t seq, const void *payload);
+   bool sendRouted(pack *p);
+   void processRouted(pack *p);
+
+   uint8_t echoHexDigit(uint8_t value) {
+      value &= 0x0f;
+      return value < 10 ? '0' + value : 'A' + value - 10;
+   }
+
+   // Message format: [N<4 hex node digits>P<2 hex port digits>] <body> LF.
+   uint8_t echoMessageByte(uint16_t sourceAddress, uint8_t sourcePort,
+                           uint16_t offset) {
+      if (offset == 0) return '[';
+      if (offset == 1) return 'N';
+      if (offset >= 2 && offset <= 5) {
+         return echoHexDigit(sourceAddress >> ((5 - offset) * 4));
+      }
+      if (offset == 6) return 'P';
+      if (offset == 7) return echoHexDigit(sourcePort >> 4);
+      if (offset == 8) return echoHexDigit(sourcePort);
+      if (offset == 9) return ']';
+      if (offset == 10) return ' ';
+      if (offset == PROJECT4_ECHO_MESSAGE_LENGTH - 1) return 10;
+      return '!' + ((offset * 7 + sourceAddress % 94 + sourcePort % 94) % 94);
+   }
+
+   test_connection_t *testConnection(socket_t fd) {
+      if (fd >= MAX_NUM_OF_SOCKETS || !testConnections[fd].active) return NULL;
+      return &testConnections[fd];
+   }
+
+   // Match a bounded, validated transport header before any test-only drop.
+   bool shouldDropTestPacket(pack *p, uint8_t payloadLength) {
+      tcp_segment_t *segment;
+      uint16_t fieldValue;
+      bool dataSegment;
+      if (!testDropRule.active || p == NULL || payloadLength != sizeof(pack) ||
+          PACK_PROTOCOL(p) != PROTOCOL_TCP ||
+          sizeof(tcp_segment_t) > PACKET_MAX_PAYLOAD_SIZE) return FALSE;
+      segment = (tcp_segment_t *)p->payload;
+      dataSegment = segment->kindLength > TCP_CODE_DATA_BASE &&
+                    segment->kindLength <= TCP_CODE_DATA_BASE + TCP_DATA_SIZE;
+      if (segment->window > SOCKET_BUFFER_SIZE ||
+          (!dataSegment && segment->kindLength > TCP_CODE_PROBE)) return FALSE;
+      if (p->src != testDropRule.sourceAddress ||
+          p->dest != testDropRule.destinationAddress ||
+          segment->srcPort != testDropRule.sourcePort ||
+          segment->destPort != testDropRule.destinationPort ||
+          (testDropRule.kind == TCP_TEST_DROP_ANY_DATA ? !dataSegment :
+           segment->kindLength != testDropRule.kind)) return FALSE;
+      fieldValue = testDropRule.field == TCP_TEST_DROP_ACK ?
+                   segment->ack : segment->seq;
+      if (fieldValue != testDropRule.value) return FALSE;
+      testDropRule.matches++;
+      if (testDropRule.matches != testDropRule.occurrence) return FALSE;
+      testDropRule.active = FALSE;
+      dbg(PROJECT3_TGEN_CHANNEL,
+          "t=%s node=%d conn=%d:%d->%d:%d event=TEST_DROP state=FORWARDING kind=%d field=%s value=%d occurrence=%d netId=%d\n",
+          sim_time_string(), TOS_NODE_ID, p->src, segment->srcPort,
+          p->dest, segment->destPort, segment->kindLength,
+          testDropRule.field == TCP_TEST_DROP_ACK ? "ack" : "seq",
+          fieldValue, testDropRule.matches, p->seq);
+      return TRUE;
+   }
+
+   // Keep one compact progress line per producer offer or consumer read.
+   void logTestProgress(socket_t fd, const char *logEvent) {
+      test_connection_t *record = testConnection(fd);
+      const char *state;
+      if (record == NULL) return;
+      state = !record->isClient && record->consumerPaused ? "PAUSED" :
+              record->closeStarted ? "CLOSING" :
+              record->established ? "ESTABLISHED" : "CONNECTING";
+      dbg(PROJECT3_TGEN_CHANNEL,
+          "t=%s node=%d conn=%d %d:%d->%d:%d event=%s state=%s accepted=%d acknowledged=%d consumed=%d target=%d mismatches=%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, record->localAddress,
+          record->localPort, record->remoteAddress, record->remotePort,
+          logEvent, state, record->acceptedBytes, record->acknowledgedBytes,
+          record->consumedBytes, record->requestedBytes, record->mismatches);
+   }
+
+   void clearTestConnection(socket_t fd) {
+      if (fd < MAX_NUM_OF_SOCKETS) {
+         memset(&testConnections[fd], 0, sizeof(test_connection_t));
+      }
+   }
+
+   socket_t findTestEndpoint(uint16_t localAddress, uint8_t localPort,
+                             uint16_t remoteAddress, uint8_t remotePort,
+                             bool isClient) {
+      socket_t fd;
+      for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
+         test_connection_t *record = testConnection(fd);
+         if (record != NULL && record->isClient == isClient &&
+             record->localAddress == localAddress &&
+             record->localPort == localPort &&
+             record->remoteAddress == remoteAddress &&
+             record->remotePort == remotePort) return fd;
+      }
+      return SOCKET_NONE;
+   }
+
+   void maybeCloseClient(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      if (record == NULL || !record->isClient || !record->closeRequested ||
+          !record->established || record->closeStarted ||
+          record->acceptedBytes != record->requestedBytes) return;
+      record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
+      if (record->acknowledgedBytes != record->acceptedBytes) return;
+      if (call Transport.close(fd) == SOCKET_OK) {
+         record->closeStarted = TRUE;
+         logTestProgress(fd, "CLIENT_FIN_REQUEST");
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP client close started after %d/%d bytes acknowledged\n",
+             TOS_NODE_ID, record->acknowledgedBytes, record->requestedBytes);
+      } else {
+         logTestProgress(fd, "CLIENT_FIN_FAILURE");
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP client close failed before FIN\n", TOS_NODE_ID);
+      }
+   }
+
+   void queueClientData(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      uint8_t data[SOCKET_BUFFER_SIZE];
+      uint16_t remaining;
+      uint16_t offered;
+      int16_t accepted;
+      uint16_t i;
+
+      if (record == NULL || !record->isClient || !record->established ||
+          record->acceptedBytes >= record->requestedBytes) return;
+      remaining = record->requestedBytes - record->acceptedBytes;
+      offered = remaining > SOCKET_BUFFER_SIZE ? SOCKET_BUFFER_SIZE : remaining;
+      for (i = 0; i < offered; i++) {
+         data[i] = (record->acceptedBytes + i) & 0xff;
+      }
+      accepted = call Transport.write(fd, data, offered);
+      if (accepted <= 0) return;
+      // Producer offset advances only by bytes Transport.write accepted locally.
+      record->acceptedBytes += accepted;
+      record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
+      logTestProgress(fd, "APP_ACCEPT");
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d TCP client accepted %d/%d, acknowledged %d\n",
+          TOS_NODE_ID, record->acceptedBytes, record->requestedBytes,
+          record->acknowledgedBytes);
+      maybeCloseClient(fd);
+   }
+
+   void consumeServerData(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      uint8_t data[SOCKET_BUFFER_SIZE];
+      int16_t amount;
+      uint16_t i;
+
+      if (record == NULL || record->isClient || record->consumerPaused) return;
+      amount = call Transport.read(fd, data, sizeof(data));
+      for (i = 0; amount > 0 && i < amount; i++) {
+         if (data[i] != ((record->consumedBytes + i) & 0xff)) {
+            record->mismatches++;
+         }
+      }
+      if (amount > 0) record->consumedBytes += amount;
+      if (amount > 0) {
+         logTestProgress(fd, record->mismatches == 0 ?
+                         "APP_CONTENT_OK" : "APP_CONTENT_MISMATCH");
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP consumer fd %d read chunk %d; consumed %d; pattern %s; mismatches %d\n",
+             TOS_NODE_ID, fd, amount, record->consumedBytes,
+             record->mismatches == 0 ? "valid" : "INVALID",
+             record->mismatches);
+      }
+   }
+
+   void logEchoInput(socket_t fd, const uint8_t *data, uint8_t length,
+                     uint16_t startOffset) {
+      test_connection_t *record = testConnection(fd);
+      uint8_t i;
+      if (record == NULL) return;
+      for (i = 0; i < length; i++) {
+         if (data[i] == 10) {
+            if (record->echoNewlineSeen ||
+                startOffset + i != PROJECT4_ECHO_MESSAGE_LENGTH - 1) {
+               record->mismatches++;
+            }
+            record->echoNewlineSeen = TRUE;
+         } else if (record->echoNewlineSeen) {
+            record->mismatches++;
+         }
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d RX byte=%c\n",
+             sim_time_string(), TOS_NODE_ID, fd,
+             record->localAddress, record->localPort,
+             record->remoteAddress, record->remotePort, data[i]);
+      }
+   }
+
+   void serviceEchoServer(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      int16_t result;
+      int16_t amount;
+      uint16_t oldCount;
+      if (record == NULL || record->isClient || !record->echoMode ||
+          !record->established) return;
+
+      if (record->echoPendingOffset < record->echoPendingLength) {
+         result = call Transport.write(
+            fd, &record->echoPending[record->echoPendingOffset],
+            record->echoPendingLength - record->echoPendingOffset);
+         if (result > 0) {
+            record->echoPendingOffset += result;
+            record->echoSentBytes += result;
+            logTestProgress(fd, "ECHO_WRITE");
+         }
+         if (record->echoPendingOffset < record->echoPendingLength) return;
+         record->echoPendingOffset = 0;
+         record->echoPendingLength = 0;
+      }
+
+      amount = call Transport.read(fd, record->echoPending,
+                                   PROJECT4_ECHO_CHUNK_SIZE);
+      if (amount <= 0) return;
+      oldCount = record->consumedBytes;
+      record->consumedBytes += amount;
+      record->echoPendingLength = amount;
+      record->echoPendingOffset = 0;
+      logEchoInput(fd, record->echoPending, amount, oldCount);
+      logTestProgress(fd, "ECHO_READ");
+   }
+
+   void maybeCloseEchoClient(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      bool validMessage;
+      if (record == NULL || !record->isClient || !record->echoMode ||
+          record->closeStarted ||
+          record->acceptedBytes != PROJECT4_ECHO_MESSAGE_LENGTH ||
+          record->consumedBytes < PROJECT4_ECHO_MESSAGE_LENGTH) return;
+      validMessage = !record->echoFailed && record->mismatches == 0 &&
+                     record->consumedBytes == PROJECT4_ECHO_MESSAGE_LENGTH &&
+                     record->echoNewlineSeen;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CHECK sent=%d echoed=%d mismatches=%d result=%s\n",
+          sim_time_string(), TOS_NODE_ID, fd,
+          record->localAddress, record->localPort,
+          record->remoteAddress, record->remotePort,
+          record->acceptedBytes, record->consumedBytes, record->mismatches,
+          validMessage ? "OK" : "FAIL");
+      if (call Transport.close(fd) == SOCKET_OK) {
+         record->closeStarted = TRUE;
+         logTestProgress(fd, "ECHO_CLOSE_REQUEST");
+      } else {
+         record->echoFailed = TRUE;
+      }
+   }
+
+   void serviceEchoClient(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      uint8_t data[PROJECT4_ECHO_CHUNK_SIZE];
+      uint16_t remaining;
+      uint16_t offered;
+      uint16_t startOffset;
+      uint16_t offset;
+      uint16_t i;
+      int16_t result;
+      int16_t amount;
+      if (record == NULL || !record->isClient || !record->echoMode ||
+          !record->established || record->closeStarted) return;
+
+      if (record->acceptedBytes < PROJECT4_ECHO_MESSAGE_LENGTH) {
+         remaining = PROJECT4_ECHO_MESSAGE_LENGTH - record->acceptedBytes;
+         offered = remaining < PROJECT4_ECHO_CHUNK_SIZE ?
+                   remaining : PROJECT4_ECHO_CHUNK_SIZE;
+         for (i = 0; i < offered; i++) {
+            data[i] = echoMessageByte(record->echoSourceAddress,
+                                      record->echoSourcePort,
+                                      record->acceptedBytes + i);
+         }
+         result = call Transport.write(fd, data, offered);
+         if (result > 0) {
+            record->acceptedBytes += result;
+            logTestProgress(fd, "ECHO_WRITE");
+         } else if (result != SOCKET_WOULD_BLOCK) {
+            record->echoFailed = TRUE;
+         }
+      }
+
+      amount = call Transport.read(fd, data, sizeof(data));
+      if (amount > 0) {
+         startOffset = record->consumedBytes;
+         for (i = 0; i < amount; i++) {
+            offset = startOffset + i;
+            if (offset >= PROJECT4_ECHO_MESSAGE_LENGTH ||
+                data[i] != echoMessageByte(record->echoSourceAddress,
+                                           record->echoSourcePort, offset)) {
+               record->mismatches++;
+            }
+            if (data[i] == 10) {
+               if (record->echoNewlineSeen ||
+                   offset != PROJECT4_ECHO_MESSAGE_LENGTH - 1) {
+                  record->mismatches++;
+               }
+               record->echoNewlineSeen = TRUE;
+            } else if (record->echoNewlineSeen) {
+               record->mismatches++;
+            }
+         }
+         record->consumedBytes += amount;
+         logTestProgress(fd, "ECHO_READ");
+      } else if (amount != SOCKET_WOULD_BLOCK && amount != SOCKET_EOF) {
+         record->echoFailed = TRUE;
+      }
+      maybeCloseEchoClient(fd);
+   }
+
+   event void Boot.booted() {
+      call AMControl.start();
+      call NeighborDiscovery.start();
+      call DistanceVector.start();
+      // One bounded timer services each test consumer independently.
+      call ConsumerTimer.startPeriodic(TCP_CONSUMER_INTERVAL_MS);
+   }
+
+   event void AMControl.startDone(error_t err) {
+      if (err != SUCCESS) call AMControl.start();
+   }
+
+   event void AMControl.stopDone(error_t err) {}
+
+   event void ConsumerTimer.fired() {
+      socket_t fd;
+      for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
+         test_connection_t *record = testConnection(fd);
+         if (record == NULL) continue;
+         if (record->echoMode) {
+            if (record->isClient) serviceEchoClient(fd);
+            else serviceEchoServer(fd);
+            continue;
+         }
+         if (record->isClient) continue;
+         if (record->consumerPaused && record->autoPause &&
+             record->pauseTicks > 0) {
+            record->pauseTicks--;
+            if (record->pauseTicks == 0) {
+               record->consumerPaused = FALSE;
+               record->autoPause = FALSE;
+               if (record->sawZeroWindow) record->dropNextWindowUpdate = TRUE;
+               logTestProgress(fd, "CONSUMER_RESUME");
+               dbg(TRANSPORT_CHANNEL,
+                   "Node %d TCP test consumer resumed fd %d%s\n", TOS_NODE_ID, fd,
+                   record->dropNextWindowUpdate ?
+                   "; dropping first reopening update" : "");
+            }
+         }
+         consumeServerData(fd);
+      }
+   }
+
+   event message_t* Receive.receive(message_t* msg, void* payload, uint8_t len) {
+      pack *received;
+      if (len != sizeof(pack)) return msg;
+
+      received = (pack *)payload;
+      if (PACK_PROTOCOL(received) == PROTOCOL_PING ||
+          PACK_PROTOCOL(received) == PROTOCOL_PINGREPLY ||
+          PACK_PROTOCOL(received) == PROTOCOL_TCP) {
+         if (call AMPacket.destination(msg) != AM_BROADCAST_ADDR) {
+            processRouted(received);
+         }
+      }
+      return msg;
+   }
+
+   event void CommandHandler.ping(uint16_t destination, uint8_t *payload) {
+      pack p;
+      makePack(&p, TOS_NODE_ID, destination, MAX_TTL, PROTOCOL_PING,
+               nextSequenceNumber++, payload);
+      if (destination == TOS_NODE_ID) processRouted(&p);
+      else sendRouted(&p);
+   }
+
+   event void CommandHandler.floodPing(uint16_t destination,
+                                       uint8_t *payload) {}
+
+   event void CommandHandler.setRoutingMetric(uint8_t enabled) {
+      call DistanceVector.setQualityMetric(enabled != 0);
+   }
+
+   event void CommandHandler.setTransportDropRule(
+      uint16_t sourceAddress, uint16_t destinationAddress,
+      uint8_t sourcePort, uint8_t destinationPort,
+      uint8_t kind, uint8_t field, uint16_t value, uint16_t occurrence) {
+      bool dataKind = kind == TCP_TEST_DROP_ANY_DATA;
+      if (sourcePort == 0 || destinationPort == 0 || occurrence == 0 ||
+          field > TCP_TEST_DROP_ACK ||
+          (!dataKind && kind > TCP_CODE_PROBE)) {
+         testDropRule.active = FALSE;
+         dbg(PROJECT3_TGEN_CHANNEL,
+             "t=%s node=%d conn=unknown event=TEST_DROP_RULE_REJECT state=DISABLED reason=invalid-arguments\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      memset(&testDropRule, 0, sizeof(testDropRule));
+      testDropRule.active = TRUE;
+      testDropRule.sourceAddress = sourceAddress;
+      testDropRule.destinationAddress = destinationAddress;
+      testDropRule.sourcePort = sourcePort;
+      testDropRule.destinationPort = destinationPort;
+      testDropRule.kind = kind;
+      testDropRule.field = field;
+      testDropRule.value = value;
+      testDropRule.occurrence = occurrence;
+      dbg(PROJECT3_TGEN_CHANNEL,
+          "t=%s node=%d conn=%d:%d->%d:%d event=TEST_DROP_RULE_ARM state=ARMED kind=%d field=%s value=%d occurrence=%d\n",
+          sim_time_string(), TOS_NODE_ID, sourceAddress, sourcePort,
+          destinationAddress, destinationPort, kind,
+          field == TCP_TEST_DROP_ACK ? "ack" : "seq", value, occurrence);
+   }
+
+   event void CommandHandler.printNeighbors() {
+      call NeighborDiscovery.print();
+   }
+
+   event void CommandHandler.printRouteTable() {
+      call DistanceVector.print();
+   }
+
+   event void CommandHandler.printLinkState() {}
+
+   event void CommandHandler.printDistanceVector() {
+      call DistanceVector.print();
+   }
+
+   event void CommandHandler.setAppServer() {}
+   event void CommandHandler.setAppClient() {}
+
+   event void CommandHandler.setTestServer(uint16_t address,
+                                           uint8_t listenPort) {
+      socket_addr_t local;
+      socket_t fd;
+
+      if (address != TOS_NODE_ID || listenPort == 0) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d rejected invalid TCP server command\n", TOS_NODE_ID);
+         return;
+      }
+      if (serverSocket != SOCKET_NONE) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d already has a TCP test listener\n", TOS_NODE_ID);
+         return;
+      }
+
+      fd = call Transport.socket();
+      if (fd == SOCKET_NONE) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d cannot allocate TCP listener\n", TOS_NODE_ID);
+         return;
+      }
+      local.addr = address;
+      local.port = listenPort;
+      if (call Transport.bind(fd, &local) != SOCKET_OK ||
+          call Transport.listen(fd) != SOCKET_OK) {
+         call Transport.release(fd);
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d failed to bind TCP listener port %d\n",
+             TOS_NODE_ID, listenPort);
+         return;
+      }
+      serverSocket = fd;
+      serverEchoMode = FALSE;
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d TCP test server listening on port %d\n",
+          TOS_NODE_ID, listenPort);
+   }
+
+   event void CommandHandler.setEchoServer(uint16_t address,
+                                            uint8_t listenPort) {
+      socket_addr_t local;
+      socket_t fd;
+      if (address != TOS_NODE_ID || listenPort == 0 ||
+          serverSocket != SOCKET_NONE) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_SERVER_ERROR reason=invalid-address-or-in-use\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      fd = call Transport.socket();
+      if (fd == SOCKET_NO_RESOURCES) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_SERVER_ERROR reason=no-resources\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      local.addr = address;
+      local.port = listenPort;
+      if (call Transport.bind(fd, &local) != SOCKET_OK ||
+          call Transport.listen(fd) != SOCKET_OK) {
+         call Transport.release(fd);
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_SERVER_ERROR reason=bind-or-listen-failed\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      serverSocket = fd;
+      serverEchoMode = TRUE;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d event=ECHO_LISTEN local=%d:%d\n",
+          sim_time_string(), TOS_NODE_ID, fd, address, listenPort);
+   }
+
+   event void CommandHandler.setEchoClient(uint16_t clientAddress,
+                                            uint16_t serverAddress,
+                                            uint8_t sourcePort,
+                                            uint8_t destinationPort) {
+      socket_addr_t local;
+      socket_addr_t remote;
+      socket_t fd;
+      if (clientAddress != TOS_NODE_ID || serverAddress == 0 ||
+          serverAddress == TOS_NODE_ID ||
+          sourcePort == 0 || destinationPort == 0) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_CLIENT_ERROR reason=invalid-address\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      fd = call Transport.socket();
+      if (fd == SOCKET_NO_RESOURCES) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d event=ECHO_CLIENT_ERROR reason=no-resources\n",
+             sim_time_string(), TOS_NODE_ID);
+         return;
+      }
+      local.addr = clientAddress;
+      local.port = sourcePort;
+      remote.addr = serverAddress;
+      remote.port = destinationPort;
+      if (call Transport.bind(fd, &local) != SOCKET_OK) {
+         call Transport.release(fd);
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d event=ECHO_CLIENT_ERROR reason=bind-failed\n",
+             sim_time_string(), TOS_NODE_ID, fd);
+         return;
+      }
+      memset(&testConnections[fd], 0, sizeof(test_connection_t));
+      testConnections[fd].active = TRUE;
+      testConnections[fd].isClient = TRUE;
+      testConnections[fd].echoMode = TRUE;
+      testConnections[fd].localAddress = clientAddress;
+      testConnections[fd].remoteAddress = serverAddress;
+      testConnections[fd].localPort = sourcePort;
+      testConnections[fd].remotePort = destinationPort;
+      testConnections[fd].echoSourceAddress = clientAddress;
+      testConnections[fd].echoSourcePort = sourcePort;
+      testConnections[fd].requestedBytes = PROJECT4_ECHO_MESSAGE_LENGTH;
+      dbg(PROJECT4_APP_CHANNEL,
+          "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CONNECT\n",
+          sim_time_string(), TOS_NODE_ID, fd, clientAddress, sourcePort,
+          serverAddress, destinationPort);
+      if (call Transport.connect(fd, &remote) != SOCKET_OK) {
+         clearTestConnection(fd);
+         call Transport.release(fd);
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d event=ECHO_CLIENT_ERROR reason=connect-failed\n",
+             sim_time_string(), TOS_NODE_ID, fd);
+      }
+   }
+
+   event void CommandHandler.setTestClient(uint16_t clientAddress,
+                                           uint16_t serverAddress,
+                                           uint8_t sourcePort,
+                                           uint8_t destinationPort,
+                                           uint16_t transferBytes) {
+      socket_addr_t local;
+      socket_addr_t remote;
+      socket_t fd;
+
+      if (clientAddress != TOS_NODE_ID || serverAddress == TOS_NODE_ID ||
+          sourcePort == 0 || destinationPort == 0 ||
+          transferBytes == 0 || transferBytes > TCP_MAX_TRANSFER_BYTES) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d rejected invalid TCP client command\n", TOS_NODE_ID);
+         return;
+      }
+
+      fd = call Transport.socket();
+      if (fd == SOCKET_NONE) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d cannot allocate TCP client\n", TOS_NODE_ID);
+         return;
+      }
+      local.addr = TOS_NODE_ID;
+      local.port = sourcePort;
+      remote.addr = serverAddress;
+      remote.port = destinationPort;
+      if (call Transport.bind(fd, &local) != SOCKET_OK) {
+         call Transport.release(fd);
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d failed to bind TCP client port %d\n",
+             TOS_NODE_ID, sourcePort);
+         return;
+      }
+
+      memset(&testConnections[fd], 0, sizeof(test_connection_t));
+      testConnections[fd].active = TRUE;
+      testConnections[fd].isClient = TRUE;
+      testConnections[fd].localAddress = clientAddress;
+      testConnections[fd].remoteAddress = serverAddress;
+      testConnections[fd].localPort = sourcePort;
+      testConnections[fd].remotePort = destinationPort;
+      testConnections[fd].requestedBytes = transferBytes;
+      logTestProgress(fd, "CONN_ALLOC");
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d TCP test client connecting to %d:%d for %d bytes\n",
+          TOS_NODE_ID, serverAddress, destinationPort, transferBytes);
+      if (call Transport.connect(fd, &remote) != SOCKET_OK) {
+         clearTestConnection(fd);
+         call Transport.release(fd);
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d failed to start TCP connection\n", TOS_NODE_ID);
+      }
+   }
+
+   event void CommandHandler.closeTestClient(uint16_t clientAddress,
+                                             uint16_t serverAddress,
+                                             uint8_t sourcePort,
+                                             uint8_t destinationPort) {
+      socket_t fd;
+      test_connection_t *record;
+      if (clientAddress != TOS_NODE_ID) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d rejected TCP close command: wrong target client\n",
+             TOS_NODE_ID);
+         return;
+      }
+      fd = findTestEndpoint(clientAddress, sourcePort, serverAddress,
+                            destinationPort, TRUE);
+      record = testConnection(fd);
+      if (record == NULL) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d rejected TCP close command: no matching client\n",
+             TOS_NODE_ID);
+         return;
+      }
+      record->closeRequested = TRUE;
+      logTestProgress(fd, "CLIENT_CLOSE_REQUEST");
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d TCP client close requested for %d:%d -> %d:%d\n",
+          TOS_NODE_ID, clientAddress, sourcePort,
+          serverAddress, destinationPort);
+      maybeCloseClient(fd);
+   }
+
+   event void CommandHandler.pauseTestConsumer(uint16_t serverAddress,
+                                                uint8_t listenPort,
+                                                uint16_t clientAddress,
+                                                uint8_t sourcePort) {
+      socket_t fd;
+      test_connection_t *record;
+      if (serverAddress != TOS_NODE_ID) return;
+      fd = findTestEndpoint(serverAddress, listenPort, clientAddress,
+                            sourcePort, FALSE);
+      record = testConnection(fd);
+      if (record == NULL) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d cannot pause unknown TCP consumer %d:%d -> %d:%d\n",
+             TOS_NODE_ID, clientAddress, sourcePort, serverAddress, listenPort);
+         return;
+      }
+      record->consumerPaused = TRUE;
+      record->autoPause = FALSE;
+      record->pauseTicks = 0;
+      logTestProgress(fd, "CONSUMER_PAUSE");
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d paused TCP consumer fd %d for %d:%d -> %d:%d\n",
+          TOS_NODE_ID, fd, clientAddress, sourcePort, serverAddress, listenPort);
+   }
+
+   event void CommandHandler.resumeTestConsumer(uint16_t serverAddress,
+                                                 uint8_t listenPort,
+                                                 uint16_t clientAddress,
+                                                 uint8_t sourcePort) {
+      socket_t fd;
+      test_connection_t *record;
+      if (serverAddress != TOS_NODE_ID) return;
+      fd = findTestEndpoint(serverAddress, listenPort, clientAddress,
+                            sourcePort, FALSE);
+      record = testConnection(fd);
+      if (record == NULL) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d cannot resume unknown TCP consumer %d:%d -> %d:%d\n",
+             TOS_NODE_ID, clientAddress, sourcePort, serverAddress, listenPort);
+         return;
+      }
+      record->consumerPaused = FALSE;
+      record->autoPause = FALSE;
+      record->pauseTicks = 0;
+      logTestProgress(fd, "CONSUMER_RESUME");
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d resumed TCP consumer fd %d for %d:%d -> %d:%d\n",
+          TOS_NODE_ID, fd, clientAddress, sourcePort, serverAddress, listenPort);
+      consumeServerData(fd);
+   }
+
+   event void Transport.connectionEstablished(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      if (record != NULL && record->isClient) {
+         record->established = TRUE;
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP client fd %d established\n", TOS_NODE_ID, fd);
+         if (record->echoMode) serviceEchoClient(fd);
+         else queueClientData(fd);
+      } else {
+         socket_t accepted = SOCKET_NONE;
+         socket_result_t acceptResult;
+         socket_addr_t local;
+         socket_addr_t remote;
+         if (serverSocket == SOCKET_NONE) return;
+         acceptResult = call Transport.accept(serverSocket, &accepted);
+         if (acceptResult == SOCKET_WOULD_BLOCK) return;
+         if (acceptResult != SOCKET_OK) {
+            dbg(TRANSPORT_CHANNEL,
+                "Node %d TCP listener could not accept a connection: result %d\n",
+                TOS_NODE_ID, acceptResult);
+            return;
+         }
+         if (call Transport.endpoints(accepted, &local, &remote) != SOCKET_OK) {
+            call Transport.release(accepted);
+            return;
+         }
+         memset(&testConnections[accepted], 0, sizeof(test_connection_t));
+         testConnections[accepted].active = TRUE;
+         testConnections[accepted].established = TRUE;
+         testConnections[accepted].localAddress = local.addr;
+         testConnections[accepted].remoteAddress = remote.addr;
+         testConnections[accepted].localPort = local.port;
+         testConnections[accepted].remotePort = remote.port;
+         testConnections[accepted].echoMode = serverEchoMode;
+         if (serverEchoMode) {
+            testConnections[accepted].requestedBytes =
+               PROJECT4_ECHO_MESSAGE_LENGTH;
+            testConnections[accepted].echoSourceAddress = remote.addr;
+            testConnections[accepted].echoSourcePort = remote.port;
+         } else {
+            testConnections[accepted].consumerPaused = TRUE;
+            // The built-in pause keeps the flow-control demo deterministic.
+            testConnections[accepted].autoPause = TRUE;
+            testConnections[accepted].pauseTicks =
+               TCP_CONSUMER_PAUSE_MS / TCP_CONSUMER_INTERVAL_MS;
+         }
+         logTestProgress(accepted, "CONN_ACCEPT");
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP server accepted connection fd %d\n",
+             TOS_NODE_ID, fd);
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP test consumer paused for %d ms\n",
+             TOS_NODE_ID, TCP_CONSUMER_PAUSE_MS);
+      }
+   }
+
+   event void Transport.sendReady(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      if (record != NULL && record->echoMode && !record->isClient) {
+         serviceEchoServer(fd);
+         return;
+      }
+      if (record != NULL && record->echoMode && record->isClient) {
+         serviceEchoClient(fd);
+         return;
+      }
+      if (record != NULL && record->isClient) {
+         record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
+         queueClientData(fd);
+         maybeCloseClient(fd);
+      }
+   }
+
+   event void Transport.dataReceived(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      if (record == NULL) return;
+      if (record->echoMode && record->isClient) {
+         serviceEchoClient(fd);
+         return;
+      }
+      if (record->isClient) return;
+      if (record->echoMode) {
+         serviceEchoServer(fd);
+         return;
+      }
+      // Packet reception only notifies; the independent timer drives application reads.
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d TCP data buffered on fd %d; timer-driven consumer will read it\n",
+          TOS_NODE_ID, fd);
+   }
+
+   event void Transport.connectionClosed(socket_t fd) {
+      test_connection_t *record = testConnection(fd);
+      if (record == NULL) return;
+      if (!record->isClient) {
+         if (record->echoMode) {
+            bool success = record->consumedBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->echoSentBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->echoNewlineSeen && record->mismatches == 0;
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_SERVER_SUMMARY received=%d echoed=%d result=%s\n",
+                sim_time_string(), TOS_NODE_ID, fd,
+                record->localAddress, record->localPort,
+                record->remoteAddress, record->remotePort,
+                record->consumedBytes, record->echoSentBytes,
+                success ? "OK" : "FAIL");
+         }
+         logTestProgress(fd, "APP_CONTENT_RESULT");
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP server connection %d:%d -> %d:%d closed after %d bytes; mismatches %d\n",
+             TOS_NODE_ID, record->remoteAddress, record->remotePort,
+             record->localAddress, record->localPort,
+             record->consumedBytes, record->mismatches);
+      } else {
+         record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
+         if (record->echoMode) {
+            bool success = record->acceptedBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->acknowledgedBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->consumedBytes ==
+                           PROJECT4_ECHO_MESSAGE_LENGTH &&
+                           record->echoNewlineSeen &&
+                           record->mismatches == 0 && !record->echoFailed;
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CLIENT_SUMMARY sent=%d acked=%d echoed=%d mismatches=%d result=%s\n",
+                sim_time_string(), TOS_NODE_ID, fd,
+                record->localAddress, record->localPort,
+                record->remoteAddress, record->remotePort,
+                record->acceptedBytes, record->acknowledgedBytes,
+                record->consumedBytes, record->mismatches,
+                success ? "OK" : "FAIL");
+         } else {
+            logTestProgress(fd,
+                record->acceptedBytes == record->requestedBytes &&
+                record->acknowledgedBytes == record->requestedBytes ?
+                   "APP_CLOSE_SUCCESS" : "APP_CLOSE_FAILURE");
+            dbg(TRANSPORT_CHANNEL,
+                "Node %d TCP client %d:%d -> %d:%d close %s: accepted %d acknowledged %d of %d\n",
+                TOS_NODE_ID, record->localAddress, record->localPort,
+                record->remoteAddress, record->remotePort,
+                record->acceptedBytes == record->requestedBytes &&
+                record->acknowledgedBytes == record->requestedBytes ?
+                   "succeeded" : "failed",
+                record->acceptedBytes, record->acknowledgedBytes,
+                record->requestedBytes);
+         }
+      }
+      clearTestConnection(fd);
+   }
+
+   event void Transport.connectionFailed(socket_t fd,
+                                         socket_result_t result) {
+      test_connection_t *record = testConnection(fd);
+      if (record != NULL && record->isClient)
+         record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
+      logTestProgress(fd, "APP_TRANSFER_FAILURE");
+      dbg(TRANSPORT_CHANNEL,
+          "Node %d TCP connection fd %d failed, reason %d\n",
+          TOS_NODE_ID, fd, result);
+      if (record != NULL && record->isClient && record->echoMode) {
+         dbg(PROJECT4_APP_CHANNEL,
+             "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CLIENT_SUMMARY sent=%d echoed=%d mismatches=%d result=FAIL reason=%d\n",
+             sim_time_string(), TOS_NODE_ID, fd,
+             record->localAddress, record->localPort,
+             record->remoteAddress, record->remotePort,
+             record->acceptedBytes, record->consumedBytes,
+             record->mismatches, result);
+      } else if (record != NULL && record->isClient) {
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP client transfer failed: accepted %d acknowledged %d of %d\n",
+             TOS_NODE_ID, record->acceptedBytes, record->acknowledgedBytes,
+             record->requestedBytes);
+      } else if (record != NULL) {
+         if (record->echoMode) {
+            dbg(PROJECT4_APP_CHANNEL,
+                "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_SERVER_SUMMARY received=%d echoed=%d result=FAIL\n",
+                sim_time_string(), TOS_NODE_ID, fd,
+                record->localAddress, record->localPort,
+                record->remoteAddress, record->remotePort,
+                record->consumedBytes, record->echoSentBytes);
+         } else {
+            dbg(TRANSPORT_CHANNEL,
+                "Node %d TCP server consumer ended after %d bytes; mismatches %d\n",
+                TOS_NODE_ID, record->consumedBytes, record->mismatches);
+         }
+      }
+      clearTestConnection(fd);
+   }
+
+   command error_t TransportNetwork.send(uint16_t destination,
+                                         const uint8_t *payload) {
+      pack p;
+      const tcp_segment_t *segment = (const tcp_segment_t *)payload;
+      socket_t fd;
+      test_connection_t *record;
+      // Each transport transmission, including a retry, gets a fresh network packet ID.
+      makePack(&p, TOS_NODE_ID, destination, MAX_TTL, PROTOCOL_TCP,
+               nextSequenceNumber++, payload);
+      fd = findTestEndpoint(TOS_NODE_ID, segment->srcPort, destination,
+                            segment->destPort, FALSE);
+      record = testConnection(fd);
+      if (record != NULL && segment->kindLength == TCP_CODE_ACK &&
+          segment->window == 0) {
+         record->sawZeroWindow = TRUE;
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP test receiver advertised zero window on fd %d\n",
+             TOS_NODE_ID, fd);
+      }
+      if (record != NULL && record->dropNextWindowUpdate &&
+          segment->kindLength == TCP_CODE_ACK &&
+          segment->window > 0) {
+         record->dropNextWindowUpdate = FALSE;
+         dbg(TRANSPORT_CHANNEL,
+             "Node %d TCP test dropped reopening window update packet %d\n",
+             TOS_NODE_ID, p.seq);
+         return SUCCESS;
+      }
+      if (destination == TOS_NODE_ID) {
+         processRouted(&p);
+         return SUCCESS;
+      }
+      return sendRouted(&p) ? SUCCESS : FAIL;
+   }
+
+   void processRouted(pack *p) {
+      uint16_t next;
+      uint8_t cost;
+
+      if (PACK_TTL(p) == 0) return;
+      // Drop hooks run before normal delivery or routing and remain off by default.
+      if (shouldDropTestPacket(p, sizeof(pack))) return;
+      if (p->dest == TOS_NODE_ID) {
+         if (PACK_PROTOCOL(p) == PROTOCOL_TCP) {
+            call Transport.receive(p);
+         } else if (PACK_PROTOCOL(p) == PROTOCOL_PING) {
+            pack reply;
+            makePack(&reply, TOS_NODE_ID, p->src, MAX_TTL,
+                     PROTOCOL_PINGREPLY, nextSequenceNumber++, p->payload);
+            sendRouted(&reply);
+         } else if (PACK_PROTOCOL(p) == PROTOCOL_PINGREPLY) {
+            dbg(ROUTING_CHANNEL,
+                "Node %d received ping reply from %d seq %d\n",
+                TOS_NODE_ID, p->src, p->seq);
+         }
+         return;
+      }
+
+      if (PACK_TTL(p) <= 1 ||
+          !call DistanceVector.nextHop(p->dest, &next, &cost)) {
+         dbg(ROUTING_CHANNEL,
+             "Node %d dropped routed packet src %d dest %d seq %d\n",
+             TOS_NODE_ID, p->src, p->dest, p->seq);
+         return;
+      }
+
+      PACK_SET_TTL(p, PACK_TTL(p) - 1);
+      // Each forwarding event handles one packet, so routing work stays bounded.
+      if (call Sender.send(*p, next) == SUCCESS) {
+         dbg(ROUTING_CHANNEL,
+             "Node %d Routing Packet - src: %d, dest: %d, seq: %d, next hop: %d, cost: %d\n",
+             TOS_NODE_ID, p->src, p->dest, p->seq, next, cost);
+      } else {
+         dbg(ROUTING_CHANNEL,
+             "Node %d dropped routed packet seq %d: send queue full\n",
+             TOS_NODE_ID, p->seq);
+      }
+   }
+
+   bool sendRouted(pack *p) {
+      uint16_t next;
+      uint8_t cost;
+      if (p->dest == TOS_NODE_ID) return FALSE;
+      // Resolve the next hop on every send so retries use repaired or changed routes.
+      if (!call DistanceVector.nextHop(p->dest, &next, &cost)) {
+         dbg(ROUTING_CHANNEL,
+             "Node %d dropped packet src %d dest %d seq %d: no route\n",
+             TOS_NODE_ID, p->src, p->dest, p->seq);
+         return FALSE;
+      }
+      if (call Sender.send(*p, next) == SUCCESS) {
+         dbg(ROUTING_CHANNEL,
+             "Node %d Routing Packet - src: %d, dest: %d, seq: %d, next hop: %d, cost: %d\n",
+             TOS_NODE_ID, p->src, p->dest, p->seq, next, cost);
+         return TRUE;
+      }
+      return FALSE;
+   }
+
+   void makePack(pack *p, uint16_t src, uint16_t dest, uint8_t ttl,
+                 uint8_t protocol, uint16_t seq, const void *payload) {
+      p->src = src;
+      p->dest = dest;
+      p->seq = seq;
+      p->ttlProtocol = ((ttl & 0x0f) << 4) | (protocol & 0x0f);
+      memcpy(p->payload, payload, PACKET_MAX_PAYLOAD_SIZE);
+   }
+}
