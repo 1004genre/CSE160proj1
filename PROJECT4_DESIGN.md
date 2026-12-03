@@ -24,11 +24,10 @@ The supplied declarations are in `includes/socket.h`,
 | `close(fd)` | `command socket_result_t close(socket_t fd);` |
 | Hard release | `command socket_result_t release(socket_t fd);` |
 
-The supplied interface has no `backlog` parameter. `listen(fd)` uses the fixed
-course constant `LISTEN_BACKLOG = 2`, and values larger than the fixed capacity
-are rejected or clamped only by the application test harness. Accepted
-descriptors inherit the listener's endpoint and are never passed to `bind()`
-again.
+The supplied interface has no `backlog` parameter. The transport enforces the
+fixed `LISTEN_BACKLOG = 2` limit across handshaking and completed-but-unaccepted
+connections. Accepted descriptors inherit the listener's endpoint and are
+never passed to `bind()` again.
 
 The project will not add an on-wire socket header. A connection remains
 identified by `(localAddr, localPort, remoteAddr, remotePort)`.
@@ -131,18 +130,20 @@ Each client has its own:
 - sent, acknowledged, echoed, and mismatch counters
 - established/failed/closing/completed flags
 
-At each bounded timer activation, the client offers at most 31 bytes:
+At each bounded service pass, the client offers at most 31 bytes:
 
 ```text
-offered = min(31, 256 - acceptedBytes)
-write(fd, generated_message_bytes(acceptedBytes), offered)
+messageOffset = acceptedBytes - messageStartAccepted
+remaining = messageLength - messageOffset
+offered = min(31, remaining)
+write(fd, generated_message_bytes(messageOffset, messageLength), offered)
 ```
 
-The bytes are regenerated from `acceptedBytes` on each attempt. Only a
-positive `write()` result advances that offset, by exactly the returned count.
-Thus would-block leaves the next byte unchanged, and a short write retries
-only the unaccepted suffix. `ECHO_WRITE_IO` records requested and accepted
-counts for test evidence.
+The bytes are regenerated from the current message offset on each attempt.
+Only a positive `write()` result advances `acceptedBytes`, by exactly the
+returned count. Thus would-block leaves the next byte unchanged, and a short
+write retries only the unaccepted suffix. `ECHO_WRITE_IO` records requested and
+accepted counts for test evidence.
 
 The Project 4 client reads echoed data in 7-byte prefixes. The server reads
 input in 19-byte prefixes. No transport or socket function assumes that a write
@@ -151,8 +152,8 @@ is also a message boundary.
 ### Server reads and echo writes
 
 Each accepted server socket has an independent 32-byte pending-echo array,
-its read-buffer offset, pending-length, and paused flag. On each bounded timer
-activation:
+its read-buffer offset, pending-length, and paused flag. On each bounded
+service pass:
 
 1. Attempt to write pending echo bytes.
 2. Retain only the unaccepted suffix.
@@ -194,10 +195,11 @@ For a listener:
 - Closing one accepted socket neither closes the listener nor another accepted
   socket.
 
-Transport cleanup invalidates old timers and callbacks. Descriptor reuse uses
-the existing `allocated` and `accepted` fields plus an incremented generation
-number or equivalent table-slot invalidation, so a late timer cannot act on a
-new socket with the same index.
+Transport cleanup clears the socket-table slot, and Project4Node clears its
+matching application record in the close callback. The shared timers scan
+currently allocated records, and transport callbacks are signaled
+synchronously; this implementation does not use a per-descriptor generation
+counter or queue descriptor-only work across slot reuse.
 
 ## 6. Scheduling and application lifecycle
 
@@ -205,10 +207,14 @@ No application operation waits for network events. The server uses a periodic
 timer or socket readiness events, performs bounded work for every active
 descriptor, and returns.
 
-The fairness policy is round-robin. On each pass:
+The application uses a bounded descriptor-table scan rather than a rotating
+round-robin cursor. The periodic consumer timer visits descriptor indices in
+ascending order; readiness callbacks can also trigger a bounded service pass.
+On each pass:
 
-1. Service accept readiness once.
-2. Visit accepted descriptors in round-robin order.
+1. Accept a completed connection when the transport signals
+   `connectionEstablished`.
+2. Visit active descriptors in table order.
 3. Flush at most one pending echo prefix per descriptor.
 4. Read at most 7 or 19 bytes for a consumer.
 5. Visit client descriptors and attempt one bounded write and one bounded read.
@@ -227,36 +233,25 @@ The first message on each required stream is 256 bytes with exactly one
 newline at byte offset 255. The close-isolation demonstration also sends a
 32-byte second message on an existing stream; its newline is at offset 31.
 
-The 11-byte connection tag occupies offsets 0 through 10:
-
-```text
-[N + 4 hexadecimal node digits + P + 2 hexadecimal port digits + " "] 
-```
-
-For example, node 1 port 10 has the tag bytes:
-
-```text
-[N0001P0A ]
-```
-
-For node 4 port 10:
-
-```text
-[N0004P0A ]
-```
+The 11-byte connection tag occupies offsets 0 through 10. It is formatted as
+`[N<four-digit node hex>P<two-digit port hex>]` followed by one ASCII space
+(0x20); the space is part of the transmitted tag. For node 1 port 10, the
+transmitted tag is `[N0001P0A]` followed by that space. For node 4 port 10, it
+is `[N0004P0A]` followed by that space.
 
 More generally, node and port values are formatted as zero-padded uppercase
 hexadecimal. The node field is exactly four digits and the port field exactly
 two digits.
 
-Offsets 11 through 254 contain 244 printable ASCII bytes. If `i` is the
-message offset, the byte is:
+Offsets 11 through `messageLength - 2` contain printable ASCII bytes. If `i`
+is the message offset, the byte is:
 
 ```text
 byte[i] = '!' + ((i * 7 + (node % 94) + (port % 94)) % 94)
 ```
 
-This formula is used only for `i >= 11 && i <= 254`. The exact total is:
+For the first 256-byte message, the formula is used for `i` from 11 through
+254. The exact total is:
 
 - 11 tag bytes
 - 244 printable body bytes
@@ -413,53 +408,85 @@ The application and transport channels should separately distinguish:
 - bytes consumed by `read()`
 - bytes echoed back
 
-## 11. Discussion answers
+## 11. Discussion questions and code-based answers
 
-1. **Why are listeners separate from accepted sockets?**
+1. **Why does a listening socket remain separate from the descriptors returned
+   by `accept()`? How can two accepted sockets have the same local port without
+   receiving each other's data? Explain how your implementation records a
+   completed connection that has not yet been accepted.**
 
-   The listener owns a local endpoint and backlog; accepted sockets inherit that
-   endpoint but own distinct remote tuples and transport state. Full-tuple
-   lookup prevents two accepted sockets sharing port 41 from exchanging data.
-   Handshake completion is recorded with `accepted=false` and becomes ready for
-   accept until the application retrieves it.
+   On an incoming SYN, the transport allocates a child record with the listener
+   reference and the full local/remote endpoint tuple. `accept()` returns that
+   record's descriptor and marks it accepted; it does not replace the listener.
+   The pending count includes handshaking and established-but-unaccepted
+   records. Incoming packets are matched by the complete node/port tuple, so
+   distinct peers sharing server port 41 remain separate.
+   See [`findConnection()`](lib/modules/TransportP.nc#L249),
+   [`pendingAcceptCount()`](lib/modules/TransportP.nc#L277),
+   [`accept()`](lib/modules/TransportP.nc#L832), and the
+   [SYN allocation path](lib/modules/TransportP.nc#L1032).
 
-2. **Why may a 256-byte message require several writes, packets, and reads?**
+2. **Why can transferring a 256-byte application message require several
+   writes, packets, and reads? Describe how your application advances after a
+   partial write and recognizes a message spanning multiple reads.**
 
-   A write is limited by 128-byte send storage and transport packetization.
-   Transport packets carry only 14 data bytes in the supplied compact TCP
-   header layout. Each partial write advances a connection-specific offset by
-   the accepted count, and the receive side returns only the available prefix.
-   The application finds newline boundaries by maintaining per-socket parsing
-   state across reads.
+   The application offers at most 31 bytes per service pass; the transport
+   copies only the prefix that fits its 128-byte send buffer and each packet
+   carries at most 14 data bytes. The client advances `acceptedBytes` only by
+   the positive count returned from `write()`, then validates each returned
+   read prefix against its per-connection message offset and final LF.
+   See [`TCP_DATA_SIZE`](includes/tcp.h#L7),
+   [`Transport.write()`](lib/modules/TransportP.nc#L870),
+   [`Transport.read()`](lib/modules/TransportP.nc#L902),
+   [`echoMessageByte()`](Project4Node.nc#L119), and
+   [`serviceEchoClient()`](Project4Node.nc#L415).
 
-3. **How are would-block, EOF, and failure distinguished?**
+3. **How does your interface distinguish would-block, EOF, and a failed
+   connection? What would go wrong if an empty receive buffer were always
+   treated as EOF?**
 
-   An open socket with no receive bytes returns `SOCKET_WOULD_BLOCK`. EOF is
-   returned only after peer close and receive drain. Handshake and transport
-   failures use `SOCKET_ERR_CONNECTION_FAILED` or a named operation error.
-   Treating an empty open receive buffer as EOF would make short or segmented
-   transfers terminate before later packets arrive.
+   Named results distinguish would-block and connection errors; a positive-
+   capacity read returns EOF only when the receive buffer is empty and the peer
+   FIN has arrived. A zero-capacity read returns zero without implying EOF.
+   Treating an open, temporarily empty buffer as EOF would stop the client from
+   waiting for later segments and truncate valid streams. The API test checks
+   both open-empty would-block and post-close EOF.
+   See [socket result codes](includes/socket.h#L46),
+   [`Transport.read()`](lib/modules/TransportP.nc#L902),
+   [connection-failure signaling](lib/interfaces/Transport.nc#L25), and
+   [the would-block and EOF API assertions](tests/project4/api_validation.py#L53)
+   and [the EOF wait](tests/project4/api_validation.py#L64).
 
-4. **How are slow consumers and closing sockets isolated?**
+4. **Explain how a slow consumer or a closing connection is isolated from
+   another connection on the same node. Identify one design choice that
+   simplified your implementation.**
 
-   Each connection owns separate receive/send storage and application offsets.
-   Pausing reads changes only that socket's consumer state; the transport timer
-   continues ACKs and the server services other descriptors. Closing does not
-   invalidate other records or the listener. The table-scanning acceptance
-   design is used because it requires little state and explicitly separates
-   `HANDSHAKING`, `READY_TO_ACCEPT`, and `ACCEPTED` meanings.
+   Each accepted connection has its own transport buffers and application
+   record. Pausing reads sets the flag on only the selected accepted record;
+   the periodic timer still scans and services other active descriptors.
+   Closing one accepted record does not close its listener or its peers. The
+   simplifying design choice is table-scanning acceptance: `accept()` scans
+   the small fixed table and marks one established child as accepted instead
+   of maintaining a separate ready queue.
+   See [`test_connection_t`](Project4Node.nc#L38),
+   [`ConsumerTimer.fired()`](Project4Node.nc#L504),
+   [`Transport.close()`](lib/modules/TransportP.nc#L951),
+   [Scenario A's pause/fill check](tests/project4/scenario_a.py#L13), and
+   [Scenario D's close](tests/project4/scenario_d.py#L59) and
+   [second-message transfer](tests/project4/scenario_d.py#L77).
 
 ## 12. Submission contents
 
-The deliverable includes:
+The source documentation includes:
 
 - cumulative source and build files needed to reproduce the implementation
 - socket and echo client/server implementation
 - `README.md` with signatures, result conventions, capacities, backlog limit,
   exact message construction, topology/noise inputs, command sequences, and
   concise validation results
-- a one-page PDF describing the socket-to-transport mapping, listener/accepted
-  design, partial-I/O handling, and fair scheduling
-- concise discussion answers in PDF, separately or after the design section
+- discussion answers tied to the implementation with source links
 
-The PDF assignment defines no additional extra-credit item for Project 4.
+The assignment additionally requires a one-page design PDF and discussion
+answers in PDF. Those submission PDFs are not present in this workspace and
+must be exported or attached before submission. The assignment defines no
+additional extra-credit item for Project 4.

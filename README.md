@@ -234,8 +234,10 @@ Run them in the course TinyOS/TOSSIM environment and save the observed logs
 with the submission.
 `TestSim.injectRoutedPing` compensates for its test packet being delivered to
 the source as a received frame, so the source does not consume an extra TTL
-relative to the requested value. The design and discussion PDFs are included
-beside their Markdown sources.
+relative to the requested value. Project 4's design and discussion source is
+`PROJECT4_DESIGN.md`. The assignment also requires a one-page design PDF and
+discussion answers in PDF; those submission PDFs are not present in this
+workspace yet.
 
 # Project 3 mid-review: reliable transport
 
@@ -310,6 +312,59 @@ exhaustion in `logs/project4-api-validation.log`. Each scenario pings its
 required client/server routes before starting sockets and checks forwarding
 evidence for the actual stream data. Use `--scenario A`, `B`, `C`, or `D` to
 run one concurrency case through the convenience runner.
+
+### Project 4 interface and submission details
+
+The application uses the `Transport` socket API rather than accessing TCP
+buffers directly. Its operations are `socket() -> socket_t`,
+`bind(socket_t, socket_addr_t *) -> socket_result_t`,
+`listen(socket_t) -> socket_result_t`,
+`accept(socket_t, socket_t *) -> socket_result_t`,
+`connect(socket_t, socket_addr_t *) -> socket_result_t`,
+`write(socket_t, uint8_t *, uint16_t) -> int16_t`,
+`read(socket_t, uint8_t *, uint16_t) -> int16_t`, and
+`close(socket_t) -> socket_result_t`. The
+[Transport interface](lib/interfaces/Transport.nc) and
+[socket result definitions](includes/socket.h) are authoritative.
+
+Results are `SOCKET_OK` (0), `SOCKET_ERR_INVALID_DESCRIPTOR` (-1),
+`SOCKET_ERR_INVALID_STATE` (-2), `SOCKET_ERR_INVALID_ADDRESS` (-3),
+`SOCKET_ERR_ADDRESS_IN_USE` (-4), `SOCKET_ERR_NO_RESOURCES` (-5),
+`SOCKET_ERR_CONNECTION_FAILED` (-6), and `SOCKET_WOULD_BLOCK` (-7).
+`SOCKET_EOF` is 0 for a positive-capacity read after peer close and receive
+buffer drain. Positive `read()`/`write()` results are byte counts; zero-length
+operations return 0 without implying EOF.
+
+Resource limits are 10 socket/connection records per node, a backlog of 2
+handshaking or completed-but-unaccepted connections per listener, and 128-byte
+send and receive buffers per connection. A server needs at least three
+records for one listener plus two accepted connections. The compact transport
+header leaves 14 data bytes per packet.
+
+Each first echo message is exactly 256 bytes: an 11-byte tag consisting of
+`[N0001P0A]` followed by one ASCII space (node and port are zero-padded
+uppercase hexadecimal), 244 printable body bytes generated as
+`'!' + ((i * 7 + node % 94 + port % 94) % 94)` for offsets 11 through 254,
+and one LF byte at offset 255. Scenario D sends an additional 32-byte message
+on its still-open stream; its LF is at offset 31.
+
+The three required endpoint arrangements are:
+
+| Scenario | Client endpoints | Server endpoints |
+|---|---|---|
+| A | 1:10 and 1:11 | 3:41 for both |
+| B | 1:10 and 1:11 | 3:41 and 4:41 |
+| C | 1:10 and 4:10 | 3:41 for both |
+
+The four-node scenarios use `topo/project4_branch.topo` and
+`noise/no_noise.txt` by default: bidirectional links 1-2, 2-3, and 2-4, with
+node 2 forwarding. The standalone text echo uses
+`topo/p3_midreview.topo` with the same noise input. Run the build and scenario
+commands above from the repository root in the TinyOS/TOSSIM environment.
+
+Latest reported TOSSIM results: `api_validation.py` and `text_echo.py` passed;
+scenarios A, B, C, and D all passed through
+`concurrent_streams.py --scenario all`. Their detailed logs are listed above.
 
 Run the final-size sliding-window baseline with:
 
