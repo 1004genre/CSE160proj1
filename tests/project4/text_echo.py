@@ -62,7 +62,8 @@ def main():
             sim, output, log_path,
             r"node={0} fd=\d+ conn={0}:{1}->3:80 "
             r"event=ECHO_MESSAGE_CHECK message=1 sent=256 echoed=256 "
-            r"mismatches=0 result=OK".format(client, port),
+            r"totalSent=256 totalEchoed=256 mismatches=0 result=OK".format(
+                client, port),
             120, "client {0}:{1} echo failed".format(client, port))
 
     for client, port in ((1, 81), (2, 82)):

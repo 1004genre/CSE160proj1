@@ -272,26 +272,34 @@ listener on node 3 port 80, and checks clients 1:81 and 2:82 for exact echoed
 bytes and successful connection cleanup. Its log is
 `logs/project4-text-echo.log`.
 
-Run the four-node concurrency scenarios, pause/resume, and close-isolation
-exercise with:
+Each concurrent scenario is an independently runnable test:
+
+```sh
+python2 tests/project4/scenario_a.py
+python2 tests/project4/scenario_b.py
+python2 tests/project4/scenario_c.py
+python2 tests/project4/scenario_d.py
+```
+
+`concurrent_streams.py` remains as a convenience runner for a selected test or
+all tests:
 
 ```sh
 python2 tests/project4/concurrent_streams.py --scenario all
 ```
 
-The driver covers same-listener clients (A), two server listeners (B),
+The scenarios cover same-listener clients (A), two server listeners (B),
 same-source-port clients on separate nodes (C), and close isolation with
 listener descriptor reuse (D). Scenario A pauses one accepted consumer while
-the other connection completes. With `--scenario all`, each case runs in a
-fresh Python process so TOSSIM state from one simulation cannot interfere with
-the next. Scenario A verifies an observed partial write, partial read, and a
-full 128-byte paused receive buffer. Scenario D keeps a stream open for a
-second 32-byte message after its peer connection closes. Logs are written
-separately:
+the other connection completes. The convenience runner starts every scenario
+in a fresh Python process so TOSSIM state cannot interfere between runs.
+Scenario A verifies an observed partial write, partial read, and a full
+128-byte paused receive buffer. Scenario D keeps a stream open for a second
+32-byte message after its peer connection closes. Logs are written separately:
 `logs/project4-scenario-a.log`, `logs/project4-scenario-b.log`, and
 `logs/project4-scenario-c.log`; Scenario D uses
 `logs/project4-close-isolation.log`. Use `--scenario A`, `B`, `C`, or `D` to
-run one case.
+run one case through the convenience runner.
 
 Run the final-size sliding-window baseline with:
 
