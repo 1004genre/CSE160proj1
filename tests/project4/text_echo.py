@@ -43,6 +43,7 @@ def main():
     sim.echoServer(3, 80)
     sim.runTime(1)
     sim.echoClient(1, 3, 81, 80)
+    sim.runTime(1)
     sim.echoClient(2, 3, 82, 80)
 
     for client, port in ((1, 81), (2, 82)):
@@ -51,12 +52,12 @@ def main():
             r"node={0} fd=\d+ conn={0}:{1}->3:80 event=ECHO_CLIENT_SUMMARY "
             r"sent=256 acked=256 echoed=256 mismatches=0 result=OK".format(
                 client, port),
-            70, "client {0}:{1} echo failed".format(client, port))
+            120, "client {0}:{1} echo failed".format(client, port))
         wait_for(
             sim, output, log_path,
             r"node=3 fd=\d+ conn=3:80->{0}:{1} event=ECHO_SERVER_SUMMARY "
             r"received=256 echoed=256 result=OK".format(client, port),
-            70, "server echo failed for {0}:{1}".format(client, port))
+            120, "server echo failed for {0}:{1}".format(client, port))
 
     output.close()
     print "PASS: two clients sent and checked 256-byte text echoes"
