@@ -19,11 +19,12 @@ implementation {
 #define sim_time_string() "hardware"
 #endif
 
-   // Subtract the encoded transport header from the network payload budget.
+   // Returns bytes available for data by subtracting the transport header from the payload budget.
    uint8_t segmentDataCapacity() {
       return PACKET_MAX_PAYLOAD_SIZE - TCP_HEADER_SIZE;
    }
 
+   // Returns the encoded data length for a DATA kind byte, or zero for controls and invalid kinds.
    uint8_t segmentDataLength(tcp_segment_t *segment) {
       if (segment->kindLength > TCP_CODE_DATA_BASE &&
           segment->kindLength <= TCP_CODE_DATA_BASE + segmentDataCapacity()) {
@@ -48,6 +49,7 @@ implementation {
       }
    }
 
+   // Maps a socket state to its trace label; the switch defaults unknown values to CLOSED.
    char *stateName(enum socket_state state) {
       switch (state) {
          case LISTEN: return "LISTEN";
@@ -62,6 +64,7 @@ implementation {
       }
    }
 
+   // Logs the old/new transition, stores the new state, then writes the structured state event.
    void setState(socket_t fd, enum socket_state state) {
       enum socket_state previous = sockets[fd].state;
 
@@ -98,11 +101,12 @@ implementation {
           sockets[fd].remotePort, stateName(state), stateName(previous));
    }
 
+   // Checks both the socket-table bound and whether that slot is currently allocated.
    bool validSocket(socket_t fd) {
       return fd < MAX_NUM_OF_SOCKETS && sockets[fd].allocated;
    }
 
-   // Print the fd-to-endpoint mapping once so every event has a stable connection ID.
+   // Logs the endpoint-to-connection mapping once, after rejecting invalid socket handles.
    void logConnection(socket_t fd, const char *logEvent) {
       if (!validSocket(fd)) return;
       dbg(PROJECT3_TGEN_CHANNEL,
@@ -112,7 +116,7 @@ implementation {
           sockets[fd].remotePort, logEvent, stateName(sockets[fd].state));
    }
 
-   // Log transport byte positions, current windows, and send-queue acceptance.
+   // Computes in-flight bytes (including a candidate next segment), then logs sequence/window fields.
    void logWireSegment(socket_t fd, const char *logEvent, uint16_t seq,
                        uint16_t ack, uint8_t length, uint8_t window,
                        error_t result) {
@@ -130,7 +134,7 @@ implementation {
           sockets[fd].congestionWindow, sockets[fd].slowStartThreshold, result);
    }
 
-   // Report the per-connection Tahoe window state in the event stream.
+   // Determines the Tahoe phase from cwnd/ssthresh, then logs this socket's congestion state.
    void logCongestion(socket_t fd, const char *eventName) {
       const char *phase;
       if (!validSocket(fd)) return;
@@ -147,7 +151,7 @@ implementation {
           sockets[fd].peerWindow);
    }
 
-   // Grow once per advancing ACK: slow start is exponential, CA is additive.
+   // Grows cwnd on advancing ACKs: one MSS in slow start, or fractional MSS^2/cwnd in avoidance.
    void acknowledgeCongestion(socket_t fd, uint16_t newlyAcked) {
       uint16_t increment;
       if (!validSocket(fd) || newlyAcked == 0) return;
@@ -182,6 +186,7 @@ implementation {
       logCongestion(fd, "CONGESTION_ACK");
    }
 
+   // Halves bytes in flight, then clamps the threshold between the minimum and sender-window limit.
    uint8_t reducedThreshold(socket_t fd) {
       uint16_t value;
       value = (sockets[fd].sendNext - sockets[fd].sendUna) / 2;
@@ -192,7 +197,7 @@ implementation {
       return value;
    }
 
-   // Tahoe timeout recovery cuts new-send credit to one segment.
+   // On timeout, recalculates ssthresh and resets cwnd, growth credit, duplicate-ACK, and recovery state.
    void congestionTimeout(socket_t fd) {
       sockets[fd].slowStartThreshold = reducedThreshold(fd);
       sockets[fd].congestionWindow = TCP_CONGESTION_INITIAL_WINDOW;
@@ -202,6 +207,7 @@ implementation {
       logCongestion(fd, "CONGESTION_TIMEOUT");
    }
 
+   // Scans for a free slot, clears it, and installs the initial closed-state window defaults.
    socket_t allocateSocket() {
       socket_t fd;
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
@@ -219,6 +225,7 @@ implementation {
       return SOCKET_NONE;
    }
 
+   // Detaches this slot from listeners, logs cleanup, then zeros the complete socket record.
    void clearSocket(socket_t fd) {
       uint8_t i;
       enum socket_state previous = sockets[fd].state;
@@ -240,7 +247,7 @@ implementation {
       memset(&sockets[fd], 0, sizeof(socket_store_t));
    }
 
-   // Keep closing tuples until retry retention expires and unread bytes are consumed.
+   // Releases only after TIME_WAIT expires, the local FIN is ACKed, and outstanding/unread data is gone.
    void releaseIfDrained(socket_t fd) {
       if (!validSocket(fd) || sockets[fd].rcvLength != 0 ||
           sockets[fd].hasOutstanding || !sockets[fd].localFinAcknowledged ||
@@ -252,6 +259,7 @@ implementation {
       clearSocket(fd);
    }
 
+   // Finds an allocated non-listener whose complete local/remote address-and-port tuple matches.
    socket_t findConnection(uint16_t remoteAddr, uint8_t remotePort,
                            uint16_t localAddr, uint8_t localPort) {
       socket_t fd;
@@ -267,6 +275,7 @@ implementation {
       return SOCKET_NONE;
    }
 
+   // Finds a LISTEN socket matching the local address and port by scanning the socket table.
    socket_t findListener(uint16_t localAddr, uint8_t localPort) {
       socket_t fd;
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
@@ -279,12 +288,13 @@ implementation {
       return SOCKET_NONE;
    }
 
+   // Calculates remaining receive-buffer capacity, returning zero once the buffer is full.
    uint8_t receiveWindow(socket_store_t *connection) {
       if (connection->rcvLength >= SOCKET_BUFFER_SIZE) return 0;
       return SOCKET_BUFFER_SIZE - connection->rcvLength;
    }
 
-   // Encode one transport segment into the fixed-size network payload.
+   // Validates arguments, fills the header/window/data, then copies the segment into the fixed-size payload.
    error_t encodeSegment(socket_t fd, uint8_t kind, uint16_t seq,
                          uint16_t ack, const uint8_t *data, uint8_t length,
                          uint8_t *payload) {
@@ -314,6 +324,7 @@ implementation {
       return SUCCESS;
    }
 
+   // Encodes a segment, optionally records it for retry, submits it to Network, and logs the result.
    error_t sendSegment(socket_t fd, uint8_t kind, uint16_t seq,
                        uint16_t ack, const uint8_t *data, uint8_t length,
                        bool track) {
@@ -349,6 +360,7 @@ implementation {
       return result;
    }
 
+   // Validates that bytes are buffered and advances sendNext only after the network accepted a send.
    bool advanceSendCursor(socket_t fd, uint8_t length) {
       uint16_t outstanding;
       if (!validSocket(fd) || length == 0 ||
@@ -369,6 +381,7 @@ implementation {
       return TRUE;
    }
 
+   // Sends a bounded batch from the retained retransmit range, limited by sender and peer windows.
    void sendDataBatch(socket_t fd) {
       uint8_t sent = 0;
       uint8_t length;
@@ -414,6 +427,7 @@ implementation {
          sockets[fd].retransmitCursor < sockets[fd].retransmitEnd;
    }
 
+   // Replays a tracked control segment, or schedules Go-Back-N data from sendUna within the peer window.
    void resendOutstanding(socket_t fd) {
       uint8_t payload[PACKET_MAX_PAYLOAD_SIZE];
       uint16_t outstanding;
@@ -462,11 +476,13 @@ implementation {
           TOS_NODE_ID, fd, sockets[fd].retries);
    }
 
+   // Sends a pure ACK using sendNext as the sequence and rcvNext as the cumulative acknowledgment.
    void sendAck(socket_t fd) {
       sendSegment(fd, TCP_CODE_ACK, sockets[fd].sendNext,
                   sockets[fd].rcvNext, NULL, 0, FALSE);
    }
 
+   // Reserves one sequence number, changes to the requested close state, then sends a tracked FIN.
    void sendFin(socket_t fd, enum socket_state state) {
       uint16_t seq = sockets[fd].sendNext;
       sockets[fd].sendNext++;
@@ -479,6 +495,7 @@ implementation {
       sendSegment(fd, TCP_CODE_FIN, seq, 0, NULL, 0, TRUE);
    }
 
+   // Applies all send-window limits, transmits at most one batch, and sends FIN after queued data drains.
    void pumpData(socket_t fd) {
       uint16_t outstanding;
       uint16_t unsent;
@@ -532,6 +549,7 @@ implementation {
       }
    }
 
+   // Logs the failure, notifies the application, and clears the connection record.
    void reportFailure(socket_t fd, uint8_t reason) {
       if (validSocket(fd)) {
          dbg(PROJECT3_TGEN_CHANNEL,
@@ -546,6 +564,8 @@ implementation {
       clearSocket(fd);
    }
 
+   // Rejects invalid ACK ranges first; then handles FIN/duplicate/progress ACKs and resumes eligible sends.
+   // Advancing ACKs free the acknowledged buffer prefix, update congestion state, and signal sendReady.
    void processAck(socket_t fd, tcp_segment_t *segment) {
       uint16_t highestSent;
       uint16_t newlyAcked;
@@ -689,6 +709,7 @@ implementation {
       pumpData(fd); // An ACK or valid window update may allow another segment.
    }
 
+   // Validates incoming data and limits; accepts only the next in-order bytes, otherwise drops and ACKs.
    void receiveData(socket_t fd, tcp_segment_t *segment) {
       uint8_t length = segmentDataLength(segment);
       if (length == 0) return;
@@ -786,10 +807,12 @@ implementation {
       }
    }
 
+   // Allocates a socket-table record and returns its handle, or SOCKET_NONE when no slot is free.
    command socket_t Transport.socket() {
       return allocateSocket();
    }
 
+   // Validates a closed socket and local endpoint, rejects duplicate binds, then stores the address/port.
    command error_t Transport.bind(socket_t fd, socket_addr_t *addr) {
       socket_t i;
       if (!validSocket(fd) || addr == NULL ||
@@ -812,6 +835,7 @@ implementation {
       return SUCCESS;
    }
 
+   // Converts a bound closed socket to LISTEN and records the listener endpoint.
    command error_t Transport.listen(socket_t fd) {
       if (!validSocket(fd) || sockets[fd].state != CLOSED ||
           sockets[fd].localPort == 0) return FAIL;
@@ -821,6 +845,7 @@ implementation {
       return SUCCESS;
    }
 
+   // Returns the listener's established pending child, clearing the pending slot when accepted.
    command socket_t Transport.accept(socket_t fd) {
       socket_t child;
       if (!validSocket(fd) || sockets[fd].state != LISTEN) {
@@ -835,6 +860,7 @@ implementation {
       return child;
    }
 
+   // Validates the remote endpoint, initializes sequence state, enters SYN_SENT, and sends a tracked SYN.
    command error_t Transport.connect(socket_t fd, socket_addr_t *addr) {
       if (!validSocket(fd) || addr == NULL ||
           sockets[fd].state != CLOSED ||
@@ -854,6 +880,7 @@ implementation {
       return SUCCESS;
    }
 
+   // Copies as many bytes as fit in the send buffer and transfer limit, then asks pumpData to transmit.
    command uint16_t Transport.write(socket_t fd, uint8_t *buff,
                                     uint16_t bufflen) {
       uint16_t available;
@@ -883,6 +910,7 @@ implementation {
       return accepted;
    }
 
+   // Copies buffered receive bytes to the caller, compacts the buffer, and advertises the reopened window.
    command uint16_t Transport.read(socket_t fd, uint8_t *buff,
                                    uint16_t bufflen) {
       uint16_t amount;
@@ -903,11 +931,13 @@ implementation {
       return amount;
    }
 
+   // Returns the cumulative number of bytes acknowledged by the peer, or zero for an invalid handle.
    command uint16_t Transport.sendAcknowledged(socket_t fd) {
       if (!validSocket(fd)) return 0;
       return sockets[fd].sendAcked;
    }
 
+   // Copies the stored local and remote endpoint tuples into the caller's output structures.
    command error_t Transport.endpoints(socket_t fd, socket_addr_t *local,
                                        socket_addr_t *remote) {
       if (!validSocket(fd) || local == NULL || remote == NULL) return FAIL;
@@ -918,6 +948,7 @@ implementation {
       return SUCCESS;
    }
 
+   // Releases a listener immediately; for an established socket, requests close after queued data drains.
    command error_t Transport.close(socket_t fd) {
       if (!validSocket(fd)) return FAIL;
       if (sockets[fd].state == LISTEN) {
@@ -930,12 +961,15 @@ implementation {
       return SUCCESS;
    }
 
+   // Immediately clears an allocated socket record; unlike close, this does not wait for a handshake.
    command error_t Transport.release(socket_t fd) {
       if (!validSocket(fd)) return FAIL;
       clearSocket(fd);
       return SUCCESS;
    }
 
+   // Validates the packet/segment, handles new SYNs and handshake duplicates, then dispatches ACK, probe,
+   // data, and FIN processing for an existing connection tuple.
    command error_t Transport.receive(pack *package) {
       tcp_segment_t *segment;
       socket_t fd;
@@ -1186,6 +1220,7 @@ implementation {
       return SUCCESS;
    }
 
+   // Logs transport sizing at boot and starts the periodic retry, batching, and TIME_WAIT timer.
    event void Boot.booted() {
       dbg(TRANSPORT_CHANNEL,
           "Node %d TCP sizes: packet %d payload %d header %d data %d segment %d\n",
@@ -1194,6 +1229,7 @@ implementation {
       call RetryTimer.startPeriodic(TCP_TIMER_INTERVAL_MS);
    }
 
+   // Scans allocated sockets to resume batches, age TIME_WAIT, probe zero windows, retry, fail, and release.
    event void RetryTimer.fired() {
       socket_t fd;
       // The fixed socket table bounds this callback; each data retry is window-limited.
