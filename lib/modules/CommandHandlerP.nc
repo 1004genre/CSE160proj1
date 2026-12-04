@@ -141,12 +141,14 @@ implementation{
                 break;
 
             case CMD_STREAM_SERVER:
+                // Pass the server address and listening port to the app.
                 dbg(COMMAND_CHANNEL, "Command Type: Project 4 stream server\n");
                 signal CommandHandler.setEchoServer(readNetwork16(buff),
                                                     buff[2]);
                 break;
 
             case CMD_STREAM_CLIENT:
+                // Decode both endpoints and the app's connection tag.
                 dbg(COMMAND_CHANNEL, "Command Type: Project 4 stream client\n");
                 signal CommandHandler.setStreamClient(
                     readNetwork16(buff), readNetwork16(&buff[2]),
@@ -154,18 +156,21 @@ implementation{
                 break;
 
             case CMD_STREAM_START:
+                // Start producing bytes only after the test asks.
                 dbg(COMMAND_CHANNEL, "Command Type: Project 4 stream start\n");
                 signal CommandHandler.startStreamClient(
                     readNetwork16(buff), buff[2]);
                 break;
 
             case CMD_STREAM_NEXT_MESSAGE:
+                // Request the next message on an already open byte stream.
                 dbg(COMMAND_CHANNEL, "Command Type: Project 4 next stream message\n");
                 signal CommandHandler.startNextStreamMessage(
                     readNetwork16(buff), buff[2], readNetwork16(&buff[3]));
                 break;
 
             case CMD_SOCKET_API_VALIDATION:
+                // Run local result checks before a client connects.
                 dbg(COMMAND_CHANNEL, "Command Type: Project 4 socket API validation\n");
                 signal CommandHandler.runSocketApiValidation();
                 break;

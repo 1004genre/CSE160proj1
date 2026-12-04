@@ -26,12 +26,16 @@ interface CommandHandler{
                                    uint16_t value, uint16_t occurrence);
    event void setAppServer();
    event void setAppClient();
+   // Configure the local Project 4 listener.
    event void setEchoServer(uint16_t serverAddress, uint8_t listenPort);
+   // Bind and connect one client using its explicit source port.
    event void setEchoClient(uint16_t clientAddress, uint16_t serverAddress,
                             uint8_t sourcePort, uint8_t destinationPort);
+   // Prepare a client stream, then start it with a later command.
    event void setStreamClient(uint16_t clientAddress, uint16_t serverAddress,
                               uint8_t sourcePort, uint8_t destinationPort,
                               uint8_t tag);
+   // Resume or extend one connection without sharing app offsets.
    event void startStreamClient(uint16_t clientAddress, uint8_t sourcePort);
    event void startNextStreamMessage(uint16_t clientAddress,
                                      uint8_t sourcePort,

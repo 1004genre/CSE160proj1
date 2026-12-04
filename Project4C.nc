@@ -1,5 +1,6 @@
 configuration Project4C {}
 implementation {
+   // Build a separate Project 4 app around the shared routing and transport layers.
    components MainC, Project4Node, ActiveMessageC, CommandHandlerC;
    components NeighborDiscoveryC, DistanceVectorC, TransportP;
    components new AMReceiverC(AM_PACK) as GeneralReceive;
@@ -7,6 +8,7 @@ implementation {
    components new TimerMilliC() as TransportRetryTimer;
    components new TimerMilliC() as TestConsumerTimer;
 
+   // Start the node app and connect its radio-facing interfaces.
    Project4Node -> MainC.Boot;
    Project4Node.Receive -> GeneralReceive;
    Project4Node.AMPacket -> ActiveMessageC;
@@ -17,6 +19,7 @@ implementation {
    Project4Node.DistanceVector -> DistanceVectorC;
    DistanceVectorC.Neighbors -> NeighborDiscoveryC;
 
+   // Keep TCP state in TransportP; the app uses only its socket interface.
    Project4Node.Transport -> TransportP;
    TransportP.Network -> Project4Node.TransportNetwork;
    TransportP.Boot -> MainC.Boot;

@@ -36,21 +36,21 @@ implementation {
 
    // Per-socket test state keeps concurrent producers and consumers independent.
    typedef struct test_connection_t {
-      bool active;
-      bool isClient;
-      bool established;
-      bool consumerPaused;
-      bool autoPause;
-      bool sawZeroWindow;
-      bool dropNextWindowUpdate;
-      bool closeRequested;
-      bool closeStarted;
-      bool echoMode;
-      bool streamStarted;
-      bool streamMode;
-      bool messageComplete;
-      bool echoNewlineSeen;
-      bool echoFailed;
+      bool active; // This record belongs to a live descriptor.
+      bool isClient; // Clients write messages; servers echo them.
+      bool established; // The transport handshake has completed.
+      bool consumerPaused; // A paused server keeps data unread.
+      bool autoPause; // The legacy flow-control demo resumes by timer.
+      bool sawZeroWindow; // Record whether the peer saw a full receive buffer.
+      bool dropNextWindowUpdate; // Test one lost window reopening ACK.
+      bool closeRequested; // The legacy client asked to close.
+      bool closeStarted; // Do not request FIN twice.
+      bool echoMode; // Use the Project 4 text-stream service.
+      bool streamStarted; // Stream clients wait for an explicit start command.
+      bool streamMode; // Keep the socket open between test messages.
+      bool messageComplete; // The current message was fully checked.
+      bool echoNewlineSeen; // Track the message boundary per connection.
+      bool echoFailed; // Keep any application error in the final result.
       uint16_t localAddress;
       uint16_t remoteAddress;
       uint16_t echoSourceAddress;
@@ -61,25 +61,25 @@ implementation {
       uint8_t messageNumber;
       uint8_t echoMessageNumber;
       uint16_t requestedBytes;
-      uint16_t acceptedBytes;
-      uint16_t acknowledgedBytes;
-      uint16_t consumedBytes;
-      uint16_t messageLength;
-      uint16_t messageStartAccepted;
-      uint16_t messageStartConsumed;
+      uint16_t acceptedBytes; // Bytes copied into local transport storage.
+      uint16_t acknowledgedBytes; // Bytes the peer transport acknowledged.
+      uint16_t consumedBytes; // Bytes returned by this socket's read call.
+      uint16_t messageLength; // Length of the current application message.
+      uint16_t messageStartAccepted; // Start offset for this message's writes.
+      uint16_t messageStartConsumed; // Start offset for this message's echo.
       uint16_t echoMessageLength;
       uint16_t echoMessageOffset;
-      uint16_t mismatches;
-      uint16_t echoSentBytes;
-      uint8_t echoPendingLength;
-      uint8_t echoPendingOffset;
-      uint8_t echoPending[PROJECT4_ECHO_CHUNK_SIZE];
+      uint16_t mismatches; // Count wrong, extra, or misplaced bytes.
+      uint16_t echoSentBytes; // Bytes accepted for echo by this transport.
+      uint8_t echoPendingLength; // Bytes read and waiting to be echoed.
+      uint8_t echoPendingOffset; // First byte not yet accepted for echo.
+      uint8_t echoPending[PROJECT4_ECHO_CHUNK_SIZE]; // Bounded echo storage.
       uint8_t pauseTicks;
    } test_connection_t;
 
    // One disabled-by-default test rule can discard a selected routed TCP packet.
    typedef struct test_drop_rule_t {
-      bool active;
+      bool active; // Only one deterministic drop rule is armed at a time.
       uint16_t sourceAddress;
       uint16_t destinationAddress;
       uint8_t sourcePort;
@@ -92,7 +92,7 @@ implementation {
    } test_drop_rule_t;
 
    uint16_t nextSequenceNumber = 0;
-   socket_t serverSocket = SOCKET_NONE;
+   socket_t serverSocket = SOCKET_NONE; // Listener used by this node.
    bool serverEchoMode = FALSE;
    bool socketApiValidationEnabled = FALSE;
    bool socketApiEmptyReadChecked = FALSE;
@@ -111,6 +111,7 @@ implementation {
    void processRouted(pack *p);
 
    uint8_t echoHexDigit(uint8_t value) {
+      // Use uppercase hexadecimal in the connection tag.
       value &= 0x0f;
       return value < 10 ? '0' + value : 'A' + value - 10;
    }
@@ -118,6 +119,7 @@ implementation {
    // Message format: [N<4 hex node digits>P<2 hex port digits>] <body> LF.
    uint8_t echoMessageByte(uint16_t sourceAddress, uint8_t sourcePort,
                            uint16_t offset, uint16_t messageLength) {
+      // Build each byte on demand so the app does not store a full message.
       if (offset == 0) return '[';
       if (offset == 1) return 'N';
       if (offset >= 2 && offset <= 5) {
@@ -133,12 +135,14 @@ implementation {
    }
 
    test_connection_t *testConnection(socket_t fd) {
+      // Check the descriptor before indexing the app table.
       if (fd >= MAX_NUM_OF_SOCKETS || !testConnections[fd].active) return NULL;
       return &testConnections[fd];
    }
 
    void logSocketApiCheck(const char *check, int16_t actual,
                           int16_t expected) {
+      // Print both values so API failures show the exact result mismatch.
       dbg(PROJECT4_SOCKET_CHANNEL,
           "t=%s node=%d event=SOCKET_API_CHECK check=%s result=%s actual=%d expected=%d\n",
           sim_time_string(), TOS_NODE_ID, check,
@@ -150,6 +154,7 @@ implementation {
       tcp_segment_t *segment;
       uint16_t fieldValue;
       bool dataSegment;
+      // Ignore packets that cannot match the armed complete endpoint tuple.
       if (!testDropRule.active || p == NULL || payloadLength != sizeof(pack) ||
           PACK_PROTOCOL(p) != PROTOCOL_TCP ||
           sizeof(tcp_segment_t) > PACKET_MAX_PAYLOAD_SIZE) return FALSE;
@@ -167,6 +172,7 @@ implementation {
       fieldValue = testDropRule.field == TCP_TEST_DROP_ACK ?
                    segment->ack : segment->seq;
       if (fieldValue != testDropRule.value) return FALSE;
+      // Drop only the requested matching occurrence.
       testDropRule.matches++;
       if (testDropRule.matches != testDropRule.occurrence) return FALSE;
       testDropRule.active = FALSE;
@@ -181,6 +187,7 @@ implementation {
 
    // Keep one compact progress line per producer offer or consumer read.
    void logTestProgress(socket_t fd, const char *logEvent) {
+      // Keep progress counters attached to the descriptor being serviced.
       test_connection_t *record = testConnection(fd);
       const char *state;
       if (record == NULL) return;
@@ -196,6 +203,7 @@ implementation {
    }
 
    void clearTestConnection(socket_t fd) {
+      // Forget app state only after transport signals close or failure.
       if (fd < MAX_NUM_OF_SOCKETS) {
          memset(&testConnections[fd], 0, sizeof(test_connection_t));
       }
@@ -205,6 +213,7 @@ implementation {
                              uint16_t remoteAddress, uint8_t remotePort,
                              bool isClient) {
       socket_t fd;
+      // Match both endpoints so shared server ports stay unambiguous.
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *record = testConnection(fd);
          if (record != NULL && record->isClient == isClient &&
@@ -221,6 +230,7 @@ implementation {
       if (record == NULL || !record->isClient || !record->closeRequested ||
           !record->established || record->closeStarted ||
           record->acceptedBytes != record->requestedBytes) return;
+      // Wait for the accepted bytes before starting graceful close.
       record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
       if (record->acknowledgedBytes != record->acceptedBytes) return;
       if (call Transport.close(fd) == SOCKET_OK) {
@@ -246,11 +256,13 @@ implementation {
 
       if (record == NULL || !record->isClient || !record->established ||
           record->acceptedBytes >= record->requestedBytes) return;
+      // Offer only the suffix not accepted by an earlier write call.
       remaining = record->requestedBytes - record->acceptedBytes;
       offered = remaining > SOCKET_BUFFER_SIZE ? SOCKET_BUFFER_SIZE : remaining;
       for (i = 0; i < offered; i++) {
          data[i] = (record->acceptedBytes + i) & 0xff;
       }
+      // Transport copies this prefix before the stack buffer is reused.
       accepted = call Transport.write(fd, data, offered);
       if (accepted <= 0) return;
       // Producer offset advances only by bytes Transport.write accepted locally.
@@ -271,6 +283,7 @@ implementation {
       uint16_t i;
 
       if (record == NULL || record->isClient || record->consumerPaused) return;
+      // Read consumes only the prefix returned by the socket operation.
       amount = call Transport.read(fd, data, sizeof(data));
       for (i = 0; amount > 0 && i < amount; i++) {
          if (data[i] != ((record->consumedBytes + i) & 0xff)) {
@@ -293,6 +306,7 @@ implementation {
       test_connection_t *record = testConnection(fd);
       uint8_t i;
       if (record == NULL) return;
+      // Parse and print each byte without treating it as a C string.
       for (i = 0; i < length; i++) {
          if (data[i] == 10) {
             if (record->echoNewlineSeen ||
@@ -336,6 +350,7 @@ implementation {
       if (record == NULL || record->isClient || !record->echoMode ||
           !record->established) return;
 
+      // Keep an unaccepted suffix before reading another input chunk.
       if (record->echoPendingOffset < record->echoPendingLength) {
          offered = record->echoPendingLength - record->echoPendingOffset;
          result = call Transport.write(
@@ -356,7 +371,9 @@ implementation {
          record->echoPendingLength = 0;
       }
 
+      // Do not read more while the demo has paused this connection.
       if (record->consumerPaused) return;
+      // read() frees receive space; this chunk remains app-owned until written.
       amount = call Transport.read(fd, record->echoPending,
                                    PROJECT4_ECHO_SERVER_READ_SIZE);
       if (amount == SOCKET_EOF) {
@@ -386,10 +403,12 @@ implementation {
       uint16_t messageEchoed;
       if (record == NULL || !record->isClient || !record->echoMode ||
           record->closeStarted || record->messageComplete) return;
+      // Compare offsets for this message, not total stream counters.
       messageSent = record->acceptedBytes - record->messageStartAccepted;
       messageEchoed = record->consumedBytes - record->messageStartConsumed;
       if (messageSent != record->messageLength ||
           messageEchoed < record->messageLength) return;
+      // A message is complete only after every echo byte and its final LF.
       validMessage = !record->echoFailed && record->mismatches == 0 &&
                      messageEchoed == record->messageLength &&
                      record->echoNewlineSeen;
@@ -428,17 +447,20 @@ implementation {
           !record->established || !record->streamStarted ||
           record->closeStarted || record->messageComplete) return;
 
+      // Write and read in the same pass so neither direction stalls the other.
       messageOffset = record->acceptedBytes - record->messageStartAccepted;
       if (messageOffset < record->messageLength) {
          remaining = record->messageLength - messageOffset;
          offered = remaining < PROJECT4_ECHO_WRITE_CHUNK_SIZE ?
                    remaining : PROJECT4_ECHO_WRITE_CHUNK_SIZE;
+         // Generate the next chunk from this socket's source tag and offset.
          for (i = 0; i < offered; i++) {
             data[i] = echoMessageByte(record->echoSourceAddress,
                                       record->echoSourcePort,
                                       messageOffset + i,
                                       record->messageLength);
          }
+         // Advance only by the prefix that transport copied.
          result = call Transport.write(fd, data, offered);
          if (result > 0) {
             record->acceptedBytes += result;
@@ -453,9 +475,11 @@ implementation {
          }
       }
 
+      // Read the echo even if the write above accepted only part of its chunk.
       amount = call Transport.read(fd, echoed, sizeof(echoed));
       if (amount > 0) {
          startOffset = record->consumedBytes - record->messageStartConsumed;
+         // Check byte order and require one LF at the message end.
          for (i = 0; i < amount; i++) {
             offset = startOffset + i;
             if (offset >= record->messageLength ||
@@ -503,6 +527,7 @@ implementation {
 
    event void ConsumerTimer.fired() {
       socket_t fd;
+      // Visit every socket once so one blocked connection cannot starve another.
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *record = testConnection(fd);
          if (record == NULL) continue;
@@ -532,9 +557,11 @@ implementation {
 
    event message_t* Receive.receive(message_t* msg, void* payload, uint8_t len) {
       pack *received;
+      // Only route complete course packets.
       if (len != sizeof(pack)) return msg;
 
       received = (pack *)payload;
+      // Pass only protocols owned by this node application.
       if (PACK_PROTOCOL(received) == PROTOCOL_PING ||
           PACK_PROTOCOL(received) == PROTOCOL_PINGREPLY ||
           PACK_PROTOCOL(received) == PROTOCOL_TCP) {
@@ -565,6 +592,7 @@ implementation {
       uint8_t sourcePort, uint8_t destinationPort,
       uint8_t kind, uint8_t field, uint16_t value, uint16_t occurrence) {
       bool dataKind = kind == TCP_TEST_DROP_ANY_DATA;
+      // Reject invalid rules before storing them for packet delivery.
       if (sourcePort == 0 || destinationPort == 0 || occurrence == 0 ||
           field > TCP_TEST_DROP_ACK ||
           (!dataKind && kind > TCP_CODE_PROBE)) {
@@ -651,6 +679,7 @@ implementation {
                                             uint8_t listenPort) {
       socket_addr_t local;
       socket_t fd;
+      // A listener binds only this node's address and an unused port.
       if (address != TOS_NODE_ID || listenPort == 0 ||
           serverSocket != SOCKET_NONE) {
          dbg(PROJECT4_APP_CHANNEL,
@@ -658,6 +687,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID);
          return;
       }
+      // Allocate, bind, then listen before publishing the listener descriptor.
       fd = call Transport.socket();
       if (fd == SOCKET_NO_RESOURCES) {
          dbg(PROJECT4_APP_CHANNEL,
@@ -713,9 +743,11 @@ implementation {
       socketApiEmptyReadChecked = FALSE;
       socketApiEofChecked = FALSE;
 
+      // Empty accept must return at once while the listener stays active.
       result = call Transport.accept(serverSocket, &accepted);
       logSocketApiCheck("accept-would-block", result, SOCKET_WOULD_BLOCK);
 
+      // An invalid descriptor must fail before touching a receive buffer.
       readResult = call Transport.read(SOCKET_NONE, &probe, 1);
       logSocketApiCheck("read-invalid-descriptor", readResult,
                         SOCKET_ERR_INVALID_DESCRIPTOR);
@@ -732,6 +764,7 @@ implementation {
          logSocketApiCheck("release-bind-probe", result, SOCKET_OK);
       }
 
+      // Fill the table to prove exhaustion does not overwrite live entries.
       while (count < MAX_NUM_OF_SOCKETS) {
          fd = call Transport.socket();
          if (fd == SOCKET_NO_RESOURCES) break;
@@ -756,6 +789,7 @@ implementation {
       socket_addr_t local;
       socket_addr_t remote;
       socket_t fd;
+      // Bind each client to its explicit local port before connecting.
       if (clientAddress != TOS_NODE_ID || serverAddress == 0 ||
           serverAddress == TOS_NODE_ID ||
           sourcePort == 0 || destinationPort == 0) {
@@ -782,6 +816,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID, fd);
          return;
       }
+      // Keep app offsets and the transport descriptor aligned by fd.
       memset(&testConnections[fd], 0, sizeof(test_connection_t));
       testConnections[fd].active = TRUE;
       testConnections[fd].isClient = TRUE;
@@ -802,6 +837,7 @@ implementation {
           "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CONNECT\n",
           sim_time_string(), TOS_NODE_ID, fd, clientAddress, sourcePort,
           serverAddress, destinationPort);
+      // Stream tests wait for their separate start command.
       if (!startImmediately) {
          dbg(PROJECT4_APP_CHANNEL,
              "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_CLIENT_PREPARED tag=%d\n",
@@ -844,6 +880,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID);
          return;
       }
+      // Locate only this node's client record by its explicitly bound port.
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *candidate = testConnection(fd);
          if (candidate != NULL && candidate->isClient &&
@@ -858,6 +895,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID, clientAddress, sourcePort);
          return;
       }
+      // Starting the stream releases the producer for this connection only.
       record->streamStarted = TRUE;
       dbg(PROJECT4_APP_CHANNEL,
           "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_START tag=%d established=%d\n",
@@ -878,6 +916,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID);
          return;
       }
+      // Find this client's state without changing other active connections.
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *candidate = testConnection(fd);
          if (candidate != NULL && candidate->isClient &&
@@ -895,6 +934,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID, clientAddress, sourcePort);
          return;
       }
+      // Save per-message offsets while keeping stream totals cumulative.
       record->messageStartAccepted = record->acceptedBytes;
       record->messageStartConsumed = record->consumedBytes;
       record->messageLength = messageLength;
@@ -1083,6 +1123,7 @@ implementation {
    event void Transport.connectionEstablished(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       if (record != NULL && record->isClient) {
+         // Connect completes here; the earlier request only started the handshake.
          record->established = TRUE;
          if (record->echoMode) {
             dbg(PROJECT4_APP_CHANNEL,
@@ -1104,6 +1145,7 @@ implementation {
          socket_addr_t local;
          socket_addr_t remote;
          if (serverSocket == SOCKET_NONE) return;
+         // Accept one completed child; never wait for another handshake here.
          acceptResult = call Transport.accept(serverSocket, &accepted);
          if (acceptResult == SOCKET_WOULD_BLOCK) return;
          if (acceptResult != SOCKET_OK) {
@@ -1116,6 +1158,7 @@ implementation {
             call Transport.release(accepted);
             return;
          }
+         // Give the returned descriptor its own application state.
          memset(&testConnections[accepted], 0, sizeof(test_connection_t));
          testConnections[accepted].active = TRUE;
          testConnections[accepted].established = TRUE;
@@ -1124,6 +1167,7 @@ implementation {
          testConnections[accepted].localPort = local.port;
          testConnections[accepted].remotePort = remote.port;
          testConnections[accepted].echoMode = serverEchoMode;
+         // The first accepted socket checks that an open empty read blocks.
          if (serverEchoMode && socketApiValidationEnabled &&
              !socketApiEmptyReadChecked) {
             uint8_t probe = 0;
@@ -1163,6 +1207,7 @@ implementation {
 
    event void Transport.sendReady(socket_t fd) {
       test_connection_t *record = testConnection(fd);
+      // A send-ready event means retry pending socket work for this fd.
       if (record != NULL && record->echoMode && !record->isClient) {
          serviceEchoServer(fd);
          return;
@@ -1181,6 +1226,7 @@ implementation {
    event void Transport.dataReceived(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       if (record == NULL) return;
+      // Use the notification to try a read; it does not promise a full chunk.
       if (record->echoMode && record->isClient) {
          serviceEchoClient(fd);
          return;
@@ -1199,6 +1245,7 @@ implementation {
    event void Transport.connectionClosed(socket_t fd) {
       test_connection_t *record = testConnection(fd);
       if (record == NULL) return;
+      // Report success only after transport finishes the graceful close.
       if (!record->isClient) {
          if (record->echoMode) {
             bool success = record->consumedBytes > 0 &&
@@ -1256,6 +1303,7 @@ implementation {
    event void Transport.connectionFailed(socket_t fd,
                                          socket_result_t result) {
       test_connection_t *record = testConnection(fd);
+      // Capture final counters before clearing the app record.
       if (record != NULL && record->isClient)
          record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
       logTestProgress(fd, "APP_TRANSFER_FAILURE");
@@ -1299,6 +1347,7 @@ implementation {
       socket_t fd;
       test_connection_t *record;
       // Each transport transmission, including a retry, gets a fresh network packet ID.
+      // Wrap each transport segment in the existing routed packet format.
       makePack(&p, TOS_NODE_ID, destination, MAX_TTL, PROTOCOL_TCP,
                nextSequenceNumber++, payload);
       fd = findTestEndpoint(TOS_NODE_ID, segment->srcPort, destination,
@@ -1331,9 +1380,11 @@ implementation {
       uint16_t next;
       uint8_t cost;
 
+      // Drop expired packets before delivery or forwarding.
       if (PACK_TTL(p) == 0) return;
       // Drop hooks run before normal delivery or routing and remain off by default.
       if (shouldDropTestPacket(p, sizeof(pack))) return;
+      // Deliver local packets to transport and forward the other protocols.
       if (p->dest == TOS_NODE_ID) {
          if (PACK_PROTOCOL(p) == PROTOCOL_TCP) {
             call Transport.receive(p);
@@ -1358,6 +1409,7 @@ implementation {
          return;
       }
 
+      // Lower the TTL once before sending to the next hop.
       PACK_SET_TTL(p, PACK_TTL(p) - 1);
       // Each forwarding event handles one packet, so routing work stays bounded.
       if (call Sender.send(*p, next) == SUCCESS) {
@@ -1376,6 +1428,7 @@ implementation {
       uint8_t cost;
       if (p->dest == TOS_NODE_ID) return FALSE;
       // Resolve the next hop on every send so retries use repaired or changed routes.
+      // Resolve the current route for each packet and retry.
       if (!call DistanceVector.nextHop(p->dest, &next, &cost)) {
          dbg(ROUTING_CHANNEL,
              "Node %d dropped packet src %d dest %d seq %d: no route\n",
@@ -1393,6 +1446,7 @@ implementation {
 
    void makePack(pack *p, uint16_t src, uint16_t dest, uint8_t ttl,
                  uint8_t protocol, uint16_t seq, const void *payload) {
+      // Preserve the course header and copy only its fixed payload size.
       p->src = src;
       p->dest = dest;
       p->seq = seq;

@@ -204,6 +204,7 @@ implementation {
 
    socket_t allocateSocket() {
       socket_t fd;
+      // Reuse only a free table slot; never overwrite a live connection.
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          if (!sockets[fd].allocated) {
             memset(&sockets[fd], 0, sizeof(socket_store_t));
@@ -801,11 +802,13 @@ implementation {
 
    command socket_result_t Transport.bind(socket_t fd, socket_addr_t *addr) {
       socket_t i;
+      // Validate the descriptor and address before reserving the local port.
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (sockets[fd].state != CLOSED) return SOCKET_ERR_INVALID_STATE;
       if (addr == NULL || addr->addr != TOS_NODE_ID || addr->port == 0)
          return SOCKET_ERR_INVALID_ADDRESS;
 
+      // A local address and port can belong to only one new socket.
       for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
          if (i != fd && sockets[i].allocated &&
              sockets[i].localAddr == addr->addr &&
@@ -821,6 +824,7 @@ implementation {
    }
 
    command socket_result_t Transport.listen(socket_t fd) {
+      // Keep this bound descriptor as the listener for future connections.
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (sockets[fd].state != CLOSED) return SOCKET_ERR_INVALID_STATE;
       if (sockets[fd].localPort == 0) return SOCKET_ERR_INVALID_ADDRESS;
@@ -835,6 +839,7 @@ implementation {
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (acceptedFd == NULL) return SOCKET_ERR_INVALID_ADDRESS;
       if (sockets[fd].state != LISTEN) return SOCKET_ERR_INVALID_STATE;
+      // Return an established child once; do not block while none is ready.
       for (child = 0; child < MAX_NUM_OF_SOCKETS; child++) {
          if (sockets[child].allocated &&
              sockets[child].listenerFd == fd &&
@@ -856,6 +861,7 @@ implementation {
       if (addr == NULL || addr->addr == TOS_NODE_ID || addr->port == 0)
          return SOCKET_ERR_INVALID_ADDRESS;
 
+      // Save the peer tuple before starting asynchronous handshake setup.
       sockets[fd].remoteAddr = addr->addr;
       sockets[fd].remotePort = addr->port;
       logConnection(fd, "CONN_ALLOC");
@@ -881,7 +887,7 @@ implementation {
       if (sockets[fd].sendLength > SOCKET_BUFFER_SIZE ||
           sockets[fd].sendTotal >= TCP_MAX_TRANSFER_BYTES)
          return SOCKET_ERR_INVALID_STATE;
-      // Return only the bytes copied into this connection's local send buffer.
+      // Return only the prefix copied into this connection's send buffer.
       available = SOCKET_BUFFER_SIZE - sockets[fd].sendLength;
       transferRemaining = TCP_MAX_TRANSFER_BYTES - sockets[fd].sendTotal;
       accepted = bufflen < available ? bufflen : available;
@@ -895,6 +901,7 @@ implementation {
          }
          pumpData(fd);
       }
+      // No free send space is temporary, so the caller can retry later.
       if (accepted == 0) return SOCKET_WOULD_BLOCK;
       return accepted;
    }
@@ -914,6 +921,7 @@ implementation {
       if (sockets[fd].rcvLength > SOCKET_BUFFER_SIZE)
          return SOCKET_ERR_INVALID_STATE;
 
+      // Read any available prefix, even when it is shorter than capacity.
       amount = bufflen < sockets[fd].rcvLength ?
                bufflen : sockets[fd].rcvLength;
       if (amount > 0) {
@@ -925,6 +933,7 @@ implementation {
          sendAck(fd);
          releaseIfDrained(fd);
       }
+      // EOF waits until a positive-capacity read drains the prior bytes.
       if (amount == 0) {
          return sockets[fd].peerFinReceived ? SOCKET_EOF : SOCKET_WOULD_BLOCK;
       }
@@ -952,6 +961,7 @@ implementation {
       socket_t child;
       if (!validSocket(fd)) return SOCKET_ERR_INVALID_DESCRIPTOR;
       if (sockets[fd].state == LISTEN) {
+         // Drop unaccepted children, but keep accepted connections independent.
          for (child = 0; child < MAX_NUM_OF_SOCKETS; child++) {
             if (child != fd && sockets[child].allocated &&
                 sockets[child].listenerFd == fd &&
@@ -964,6 +974,7 @@ implementation {
       }
       if (sockets[fd].state != ESTABLISHED)
          return SOCKET_ERR_INVALID_STATE;
+      // Stop new writes; pump queued bytes before the transport sends FIN.
       sockets[fd].closeRequested = TRUE;
       pumpData(fd);
       return SOCKET_OK;
@@ -996,6 +1007,7 @@ implementation {
          return FAIL;
       }
 
+      // Established traffic must match the full local and remote tuple.
       fd = findConnection(package->src, segment->srcPort,
                           package->dest, segment->destPort);
       if (fd == SOCKET_NONE && segment->kindLength == TCP_CODE_SYN) {
@@ -1008,6 +1020,7 @@ implementation {
                 segment->seq);
             return FAIL;
          }
+         // Only a new SYN may fall back to the local listener tuple.
          listener = findListener(package->dest, segment->destPort);
          if (listener == SOCKET_NONE) {
             dbg(PROJECT3_TGEN_CHANNEL,
@@ -1019,6 +1032,7 @@ implementation {
                 TOS_NODE_ID, package->src, segment->srcPort);
             return FAIL;
          }
+         // Reserve bounded room for handshakes and completed unaccepted peers.
          if (pendingAcceptCount(listener) >= LISTEN_BACKLOG) {
             dbg(PROJECT3_TGEN_CHANNEL,
                 "t=%s node=%d conn=unknown %d:%d->%d:%d event=SYN_REJECT state=LISTEN reason=backlog-full\n",

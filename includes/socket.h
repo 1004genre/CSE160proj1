@@ -58,9 +58,9 @@ enum socket_result_code {
 // State for a bounded transport connection or listener.
 typedef struct socket_store_t{
     bool allocated;
-    bool accepted;
+    bool accepted; // accept() returns this connection only once.
     enum socket_state state;
-    socket_t listenerFd;
+    socket_t listenerFd; // Incoming connection's listener, or SOCKET_NONE.
     uint16_t localAddr;
     socket_port_t localPort;
     uint16_t remoteAddr;
