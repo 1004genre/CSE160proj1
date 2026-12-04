@@ -103,6 +103,7 @@ class Project4Run(object):
     def __init__(self, topology="project4_branch.topo", noise="no_noise.txt",
                  logName="project4-streams.log", seed=1,
                  transportDebug=False):
+        # Keep each scenario's output and simulator state separate.
         self.sim = TestSim(seed)
         log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
         if not os.path.isdir(log_dir):
@@ -112,6 +113,7 @@ class Project4Run(object):
         self.sim.loadTopo(topology)
         self.sim.loadNoise(noise)
         self.sim.bootAll()
+        # Capture app and socket events; add verbose TCP logs only on request.
         channels = [self.sim.COMMAND_CHANNEL, self.sim.ROUTING_CHANNEL,
                     self.sim.PROJECT3_TGEN_CHANNEL,
                     self.sim.PROJECT4_APP_CHANNEL,
@@ -123,10 +125,12 @@ class Project4Run(object):
         self.runTime(30)
 
     def runTime(self, seconds):
+        # Flush logs after every bounded simulation step.
         self.sim.runTime(seconds)
         self.output.flush()
 
     def cmdStreamServer(self, serverAddress, listenPort):
+        # Let the command event create and bind the listener before clients start.
         self.sim.cmdStreamServer(serverAddress, listenPort)
         self.runTime(1)
 

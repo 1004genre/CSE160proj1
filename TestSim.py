@@ -184,6 +184,7 @@ class TestSim:
         self.sendCMD(self.CMD_ECHO_CLIENT, clientAddress, payload)
 
     def cmdStreamServer(self, serverAddress, listenPort):
+        # The wire payload carries the listener's node address and port.
         if not 1 <= listenPort <= 255:
             raise ValueError('Stream listen port must be between 1 and 255')
         payload = self._encode16(serverAddress) + chr(listenPort)
@@ -191,6 +192,7 @@ class TestSim:
 
     def cmdStreamClient(self, clientAddress, sourcePort, serverAddress,
                         destinationPort, tag):
+        # Keep both client endpoints and the stream tag in the command.
         if not 1 <= sourcePort <= 255 or not 1 <= destinationPort <= 255:
             raise ValueError('Stream ports must be between 1 and 255')
         if not 0 <= tag <= 255:
@@ -201,12 +203,14 @@ class TestSim:
         self.sendCMD(self.CMD_STREAM_CLIENT, clientAddress, payload)
 
     def cmdStreamStart(self, clientAddress, sourcePort):
+        # Start one prepared client using its local descriptor tuple.
         if not 1 <= sourcePort <= 255:
             raise ValueError('Stream source port must be between 1 and 255')
         payload = self._encode16(clientAddress) + chr(sourcePort)
         self.sendCMD(self.CMD_STREAM_START, clientAddress, payload)
 
     def cmdStreamNextMessage(self, clientAddress, sourcePort, messageLength):
+        # The test uses one fixed 32-byte message to check message boundaries.
         if not 1 <= sourcePort <= 255:
             raise ValueError('Stream source port must be between 1 and 255')
         if messageLength != 32:
@@ -216,6 +220,7 @@ class TestSim:
         self.sendCMD(self.CMD_STREAM_NEXT_MESSAGE, clientAddress, payload)
 
     def cmdSocketApiValidation(self, nodeID):
+        # This command has no payload; validation uses the active listener.
         self.sendCMD(self.CMD_SOCKET_API_VALIDATION, nodeID, '')
 
     def cmdStreamClose(self, clientAddress, serverAddress, sourcePort,

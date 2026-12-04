@@ -16,6 +16,7 @@ def read_log(path):
 
 
 def wait_for(runner, pattern, seconds, message):
+    # Advance simulated time in short steps while waiting for one event.
     matcher = re.compile(pattern)
     for unused in range(seconds):
         runner.runTime(1)
@@ -25,6 +26,7 @@ def wait_for(runner, pattern, seconds, message):
 
 
 def client_summary_pattern(client, source_port, server, dest_port, total=256):
+    # Require exact send, ACK, echo, and mismatch totals for this tuple.
     return (r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
             r"event=ECHO_CLIENT_SUMMARY sent={4} acked={4} echoed={4} "
             r"mismatches=0 result=OK").format(
@@ -46,6 +48,7 @@ def message_check_pattern(client, source_port, server, dest_port,
 
 
 def accepted_descriptor(log, server, listen_port, client, source_port):
+    # Capture the server's descriptor to check accept and later reuse.
     match = re.search(
         r"node={0} fd=(\d+) conn={0}:{1}->{2}:{3} "
         r"event=STREAM_ACCEPTED".format(
@@ -60,6 +63,7 @@ def accepted_descriptor(log, server, listen_port, client, source_port):
 
 def verify_route_pings(runner, clients):
     checked = set()
+    # Check each client/server route once before testing transport.
     for client, source_port, server, dest_port, unused_tag in clients:
         pair = (client, server)
         if pair in checked:
@@ -76,6 +80,7 @@ def verify_route_pings(runner, clients):
 
 
 def verify_multi_hop_data(log, connections):
+    # Require a forwarded data packet in both directions for every route.
     for client, server in connections:
         for source, destination in ((client, server), (server, client)):
             pattern = (
@@ -90,6 +95,7 @@ def verify_multi_hop_data(log, connections):
 
 def verify_interleaving(log, clients):
     first_progress = []
+    # Each client must start writing before any client finishes.
     for client, source_port, server, dest_port, unused_tag in clients:
         pattern = re.compile(
             r"node={0} conn=\d+ {0}:{1}->{2}:{3} event=ECHO_WRITE".format(
@@ -114,6 +120,7 @@ def verify_partial_io_and_pause_fill(log, paused):
         r"node={0} fd=\d+ conn={0}:{1}->{2}:{3} "
         r"event=ECHO_WRITE_IO requested=(\d+) accepted=(\d+)".format(
             client, source_port, server, dest_port))
+    # Confirm the app sees a positive short write and retries its suffix.
     partial_write = False
     for requested, accepted in client_write.findall(log):
         if 0 < int(accepted) < int(requested):
@@ -124,6 +131,7 @@ def verify_partial_io_and_pause_fill(log, paused):
             "Scenario A did not observe a positive partial write for "
             "{0}:{1}".format(client, source_port))
 
+    # A socket read may also return less than its supplied capacity.
     server_read = re.compile(
         r"node={2} fd=\d+ conn={2}:{3}->{0}:{1} "
         r"event=ECHO_READ_IO capacity=(\d+) read=(\d+)".format(
@@ -134,6 +142,7 @@ def verify_partial_io_and_pause_fill(log, paused):
             "Scenario A did not observe a positive partial read for "
             "{0}:{1}".format(client, source_port))
 
+    # Pausing one reader must fill only that connection's receive buffer.
     full_buffer = re.compile(
         r"node={0} conn=\d+ {0}:{1}<-{2}:{3} event=DATA_ACCEPT "
         r".*buffered=128(?:\s|$)".format(server, dest_port, client, source_port))
@@ -145,10 +154,12 @@ def verify_partial_io_and_pause_fill(log, paused):
 
 def run_scenario(name, scenario, pause_first=False,
                  verify_partial_io=False, verify_distinct_accepts=False):
+    # Start one clean simulation for the selected endpoint arrangement.
     log_name = "project4-scenario-{0}.log".format(name.lower())
     runner = Project4Run(logName=log_name)
     try:
         verify_route_pings(runner, scenario["clients"])
+        # Start each listener before asking any client to connect.
         for server, port in scenario["servers"]:
             runner.cmdStreamServer(server, port)
             if not re.search(
@@ -158,6 +169,7 @@ def run_scenario(name, scenario, pause_first=False,
                 raise RuntimeError(
                     "Stream server did not start on {0}:{1}".format(server, port))
 
+        # Prepare every client, then wait for handshake and accept events.
         for client, source_port, server, dest_port, tag in scenario["clients"]:
             runner.cmdStreamClient(client, source_port, server, dest_port, tag)
 
@@ -189,6 +201,7 @@ def run_scenario(name, scenario, pause_first=False,
                 10, "Could not pause consumer for {0}:{1}".format(
                     client, source_port))
 
+        # Start producers only after the test has confirmed all accepts.
         for client, source_port, unused_server, unused_dest, unused_tag in scenario["clients"]:
             runner.cmdStreamStart(client, source_port)
 
@@ -207,6 +220,7 @@ def run_scenario(name, scenario, pause_first=False,
             runner.cmdStreamConsumerResume(
                 paused_server, paused_dest, paused_client, paused_port)
 
+        # Close only after each full message has been checked.
         for client, source_port, server, dest_port, unused_tag in scenario["clients"]:
             wait_for(runner, message_check_pattern(
                 client, source_port, server, dest_port, 1, 256), 120,
