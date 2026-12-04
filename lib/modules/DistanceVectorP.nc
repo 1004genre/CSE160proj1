@@ -263,7 +263,6 @@ implementation {
       uint16_t neighbor;
       uint8_t count = 0;
       uint16_t scanned;
-      uint8_t i;
       uint8_t neighborCount = call Neighbors.count();
       error_t sendError;
       if (neighborCursor >= neighborCount) {
@@ -300,14 +299,6 @@ implementation {
          dbg(ROUTING_CHANNEL, "Node %d deferred DV page for neighbor %d (send queue full)\n",
              TOS_NODE_ID, neighbor);
          return;
-      }
-      for (i = 0; i < count; i++) {
-         uint8_t dest;
-         uint8_t cost;
-         if (decodeDVEntry(&adv, count, i, &dest, &cost)) {
-            dbg(ROUTING_CHANNEL, "Node %d advert to %d: dest %d cost %d\n",
-                TOS_NODE_ID, neighbor, dest, cost);
-         }
       }
       destinationCursor = scanned;
       if (destinationCursor >= DV_DESTINATIONS) {
