@@ -1,3 +1,5 @@
+import os
+import sys
 from TestSim import TestSim
 
 def main():

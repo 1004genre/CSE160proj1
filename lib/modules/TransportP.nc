@@ -15,11 +15,10 @@ implementation {
    socket_store_t sockets[MAX_NUM_OF_SOCKETS];
 
 #ifndef TOSSIM
-   // Only the simulator has virtual time; keep hardware builds compilable.
 #define sim_time_string() "hardware"
 #endif
 
-   // Subtract the encoded transport header from the network payload budget.
+   // Subtract the encoded transport header from the network payload budget
    uint8_t segmentDataCapacity() {
       return PACKET_MAX_PAYLOAD_SIZE - TCP_HEADER_SIZE;
    }
@@ -32,7 +31,7 @@ implementation {
       return 0;
    }
 
-   // Decode only known controls or a positive data length within that capacity.
+   // Decode only known controls or a positive data length
    bool decodeSegment(tcp_segment_t *segment, uint8_t *dataLength) {
       if (segment == NULL || dataLength == NULL) return FALSE;
       *dataLength = segmentDataLength(segment);
@@ -102,7 +101,7 @@ implementation {
       return fd < MAX_NUM_OF_SOCKETS && sockets[fd].allocated;
    }
 
-   // Print the fd-to-endpoint mapping once so every event has a stable connection ID.
+   // Print the fd-to-endpoint mapping once so every event has a stable connection ID
    void logConnection(socket_t fd, const char *logEvent) {
       if (!validSocket(fd)) return;
       dbg(PROJECT3_TGEN_CHANNEL,
@@ -112,7 +111,7 @@ implementation {
           sockets[fd].remotePort, logEvent, stateName(sockets[fd].state));
    }
 
-   // Log transport byte positions, current windows, and send-queue acceptance.
+   // Log transport byte positions, current windows, and send-queue acceptance
    void logWireSegment(socket_t fd, const char *logEvent, uint16_t seq,
                        uint16_t ack, uint8_t length, uint8_t window,
                        error_t result) {
@@ -130,7 +129,6 @@ implementation {
           sockets[fd].congestionWindow, sockets[fd].slowStartThreshold, result);
    }
 
-   // Report the per-connection Tahoe window state in the event stream.
    void logCongestion(socket_t fd, const char *eventName) {
       const char *phase;
       if (!validSocket(fd)) return;
@@ -147,7 +145,7 @@ implementation {
           sockets[fd].peerWindow);
    }
 
-   // Grow once per advancing ACK: slow start is exponential, CA is additive.
+   // Grow once per advancing ACK slow start is exponential, CA is additive
    void acknowledgeCongestion(socket_t fd, uint16_t newlyAcked) {
       uint16_t increment;
       if (!validSocket(fd) || newlyAcked == 0) return;
@@ -165,7 +163,6 @@ implementation {
          }
          sockets[fd].congestionWindow += increment;
       } else {
-         // Accumulate fractional MSS^2/cwnd growth until a full byte increment.
          sockets[fd].congestionCredit += TCP_DATA_SIZE * newlyAcked;
          increment = sockets[fd].congestionCredit /
                      sockets[fd].congestionWindow;
@@ -192,7 +189,7 @@ implementation {
       return value;
    }
 
-   // Tahoe timeout recovery cuts new-send credit to one segment.
+   // Tahoe timeout recovery
    void congestionTimeout(socket_t fd) {
       sockets[fd].slowStartThreshold = reducedThreshold(fd);
       sockets[fd].congestionWindow = TCP_CONGESTION_INITIAL_WINDOW;
@@ -204,7 +201,7 @@ implementation {
 
    socket_t allocateSocket() {
       socket_t fd;
-      // Reuse only a free table slot; never overwrite a live connection.
+      // Reuse only a free table slot, never overwrite live connection
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          if (!sockets[fd].allocated) {
             memset(&sockets[fd], 0, sizeof(socket_store_t));
@@ -242,7 +239,7 @@ implementation {
           sockets[fd].state != TIME_WAIT || !sockets[fd].timeWaitExpired) {
          return;
       }
-      // connectionClosed means both FIN acknowledgment and local consumption completed.
+      // connectionClosed means both FIN acknowledgment and local consumption completed
       signal Transport.connectionClosed(fd);
       clearSocket(fd);
    }
@@ -274,7 +271,7 @@ implementation {
       return SOCKET_NONE;
    }
 
-   // Count handshakes and completed connections that are not yet accepted.
+   // Count handshakes and completed connections that are not yet accepted
    uint8_t pendingAcceptCount(socket_t listener) {
       socket_t fd;
       uint8_t count = 0;
@@ -310,7 +307,7 @@ implementation {
       memset(&segment, 0, sizeof(segment));
       segment.srcPort = sockets[fd].localPort;
       segment.destPort = sockets[fd].remotePort;
-      // Data length shares the kind byte; control kinds carry no application data.
+      // Data length shares the kind byte; control kinds carry no application data
       segment.kindLength = kind == TCP_KIND_DATA ?
                           TCP_CODE_DATA_BASE + length : kind;
       segment.seq = seq;
@@ -340,7 +337,7 @@ implementation {
          sockets[fd].retries = 0;
          sockets[fd].elapsedSeconds = 0;
       }
-      // Failed tracked sends keep their sequence range for a later transport retry.
+      // Failed tracked sends keep their sequence range for a later transport retry
       result = call Network.send(sockets[fd].remoteAddr, payload);
       {
          const char *logEvent = "CONTROL_TX";
@@ -374,7 +371,7 @@ implementation {
          sockets[fd].retries = 0;
          sockets[fd].elapsedSeconds = 0;
       }
-      // Advance only after the send service accepted this encoded packet.
+      // Advance only after the send service accepted this encoded packet
       sockets[fd].sendNext += length;
       return TRUE;
    }
@@ -400,7 +397,7 @@ implementation {
          sockets[fd].retransmitEnd = allowedEnd;
       }
 
-      // Retries retain the same byte range and submit no more than two packets per batch.
+      // Retries retain the same byte range and submit no more than two packets per batch
       while (sockets[fd].retransmitCursor < sockets[fd].retransmitEnd &&
              sent < TCP_DATA_BATCH_SEGMENTS) {
          uint16_t offset = sockets[fd].retransmitCursor - sockets[fd].sendUna;
@@ -410,7 +407,7 @@ implementation {
              remaining > sockets[fd].sendLength - offset) break;
          length = remaining > segmentDataCapacity() ?
                   segmentDataCapacity() : remaining;
-         // Re-encode the retained bytes with their original transport sequence range.
+         // Re-encode the retained bytes with their original transport sequence range
          if (sendSegment(fd, TCP_KIND_DATA, sockets[fd].retransmitCursor, 0,
                          &sockets[fd].sendBuff[offset], length, FALSE) != SUCCESS) {
             break;
@@ -451,7 +448,7 @@ implementation {
                 sockets[fd].remotePort, stateName(sockets[fd].state), result);
          }
       } else {
-         // Go-back-N starts at the oldest byte and stays inside the current peer window.
+         // Go-back-N starts at the oldest byte and stays inside the current peer window
          outstanding = sockets[fd].sendNext - sockets[fd].sendUna;
          window = sockets[fd].senderWindow < sockets[fd].peerWindow ?
                   sockets[fd].senderWindow : sockets[fd].peerWindow;
@@ -501,7 +498,7 @@ implementation {
       if (!validSocket(fd) || sockets[fd].state != ESTABLISHED ||
           sockets[fd].controlOutstanding || sockets[fd].retransmitPending) return;
 
-      // The buffer prefix is in flight; only its suffix is eligible for sending.
+      // The buffer prefix is in flight, only its suffix is eligible for sending.
       if (sockets[fd].sendLength > SOCKET_BUFFER_SIZE ||
           sockets[fd].sendNext < sockets[fd].sendUna) return;
       outstanding = sockets[fd].sendNext - sockets[fd].sendUna;
@@ -755,7 +752,7 @@ implementation {
          return;
       }
 
-      // Accept only the next expected byte; discard gaps and duplicates, then ACK the gap edge.
+      // Accept only the next expected byte. discard gaps and duplicates, then ACK sgain.
       if (segment->seq == sockets[fd].rcvNext &&
           length <= SOCKET_BUFFER_SIZE - sockets[fd].rcvLength) {
          memcpy(&sockets[fd].rcvdBuff[sockets[fd].rcvLength],
@@ -933,7 +930,6 @@ implementation {
          sendAck(fd);
          releaseIfDrained(fd);
       }
-      // EOF waits until a positive-capacity read drains the prior bytes.
       if (amount == 0) {
          return sockets[fd].peerFinReceived ? SOCKET_EOF : SOCKET_WOULD_BLOCK;
       }

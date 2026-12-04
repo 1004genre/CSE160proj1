@@ -36,21 +36,21 @@ implementation {
 
    // Per-socket test state keeps concurrent producers and consumers independent.
    typedef struct test_connection_t {
-      bool active; // This record belongs to a live descriptor.
-      bool isClient; // Clients write messages; servers echo them.
-      bool established; // The transport handshake has completed.
-      bool consumerPaused; // A paused server keeps data unread.
-      bool autoPause; // The legacy flow-control demo resumes by timer.
-      bool sawZeroWindow; // Record whether the peer saw a full receive buffer.
-      bool dropNextWindowUpdate; // Test one lost window reopening ACK.
-      bool closeRequested; // The legacy client asked to close.
-      bool closeStarted; // Do not request FIN twice.
-      bool echoMode; // Use the Project 4 text-stream service.
-      bool streamStarted; // Stream clients wait for an explicit start command.
-      bool streamMode; // Keep the socket open between test messages.
-      bool messageComplete; // The current message was fully checked.
-      bool echoNewlineSeen; // Track the message boundary per connection.
-      bool echoFailed; // Keep any application error in the final result.
+      bool active; 
+      bool isClient; // Clients write messages; servers echo them
+      bool established; // The transport handshake has completed
+      bool consumerPaused; // A paused server keeps data unread
+      bool autoPause; 
+      bool sawZeroWindow; // Record whether the peer saw a full receive buffer
+      bool dropNextWindowUpdate; // Test one lost window reopening ACK
+      bool closeRequested; // The legacy client asked to close
+      bool closeStarted; 
+      bool echoMode; // Use the text-stream service
+      bool streamStarted; // Stream clients wait for an explicit start command
+      bool streamMode; // Keep the socket open between test messages
+      bool messageComplete; // The current message was fully checked
+      bool echoNewlineSeen; // Track the message boundary per connection
+      bool echoFailed; // Keep any application error in the final result
       uint16_t localAddress;
       uint16_t remoteAddress;
       uint16_t echoSourceAddress;
@@ -61,25 +61,25 @@ implementation {
       uint8_t messageNumber;
       uint8_t echoMessageNumber;
       uint16_t requestedBytes;
-      uint16_t acceptedBytes; // Bytes copied into local transport storage.
-      uint16_t acknowledgedBytes; // Bytes the peer transport acknowledged.
-      uint16_t consumedBytes; // Bytes returned by this socket's read call.
-      uint16_t messageLength; // Length of the current application message.
-      uint16_t messageStartAccepted; // Start offset for this message's writes.
-      uint16_t messageStartConsumed; // Start offset for this message's echo.
+      uint16_t acceptedBytes; 
+      uint16_t acknowledgedBytes; // Bytes the peer transport acknowledged
+      uint16_t consumedBytes; // Bytes returned by this socket's read call
+      uint16_t messageLength; // Length of the current application message
+      uint16_t messageStartAccepted; // Start offset for this message's writes
+      uint16_t messageStartConsumed; // Start offset for this message's echo
       uint16_t echoMessageLength;
       uint16_t echoMessageOffset;
-      uint16_t mismatches; // Count wrong, extra, or misplaced bytes.
-      uint16_t echoSentBytes; // Bytes accepted for echo by this transport.
-      uint8_t echoPendingLength; // Bytes read and waiting to be echoed.
-      uint8_t echoPendingOffset; // First byte not yet accepted for echo.
-      uint8_t echoPending[PROJECT4_ECHO_CHUNK_SIZE]; // Bounded echo storage.
+      uint16_t mismatches; // Count wrong, extra, or misplaced bytes
+      uint16_t echoSentBytes; // Bytes accepted for echo by this transport
+      uint8_t echoPendingLength; // Bytes read and waiting to be echoed
+      uint8_t echoPendingOffset; // First byte not yet accepted for echo
+      uint8_t echoPending[PROJECT4_ECHO_CHUNK_SIZE]; // Bounded echo storage
       uint8_t pauseTicks;
    } test_connection_t;
 
    // One disabled-by-default test rule can discard a selected routed TCP packet.
    typedef struct test_drop_rule_t {
-      bool active; // Only one deterministic drop rule is armed at a time.
+      bool active; 
       uint16_t sourceAddress;
       uint16_t destinationAddress;
       uint8_t sourcePort;
@@ -92,7 +92,7 @@ implementation {
    } test_drop_rule_t;
 
    uint16_t nextSequenceNumber = 0;
-   socket_t serverSocket = SOCKET_NONE; // Listener used by this node.
+   socket_t serverSocket = SOCKET_NONE; // Listener used by this node
    bool serverEchoMode = FALSE;
    bool socketApiValidationEnabled = FALSE;
    bool socketApiEmptyReadChecked = FALSE;
@@ -101,7 +101,7 @@ implementation {
    test_drop_rule_t testDropRule;
 
 #ifndef TOSSIM
-   // Only the simulator has virtual time; keep hardware builds compilable.
+   // Only the simulator has virtual time; keep hardware builds compilable
 #define sim_time_string() "hardware"
 #endif
 
@@ -111,15 +111,12 @@ implementation {
    void processRouted(pack *p);
 
    uint8_t echoHexDigit(uint8_t value) {
-      // Use uppercase hexadecimal in the connection tag.
       value &= 0x0f;
       return value < 10 ? '0' + value : 'A' + value - 10;
    }
 
-   // Message format: [N<4 hex node digits>P<2 hex port digits>] <body> LF.
    uint8_t echoMessageByte(uint16_t sourceAddress, uint8_t sourcePort,
                            uint16_t offset, uint16_t messageLength) {
-      // Build each byte on demand so the app does not store a full message.
       if (offset == 0) return '[';
       if (offset == 1) return 'N';
       if (offset >= 2 && offset <= 5) {
@@ -213,7 +210,7 @@ implementation {
                              uint16_t remoteAddress, uint8_t remotePort,
                              bool isClient) {
       socket_t fd;
-      // Match both endpoints so shared server ports stay unambiguous.
+      // Match both endpoints
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *record = testConnection(fd);
          if (record != NULL && record->isClient == isClient &&
@@ -230,7 +227,7 @@ implementation {
       if (record == NULL || !record->isClient || !record->closeRequested ||
           !record->established || record->closeStarted ||
           record->acceptedBytes != record->requestedBytes) return;
-      // Wait for the accepted bytes before starting graceful close.
+      // Wait for the accepted bytes before starting graceful close
       record->acknowledgedBytes = call Transport.sendAcknowledged(fd);
       if (record->acknowledgedBytes != record->acceptedBytes) return;
       if (call Transport.close(fd) == SOCKET_OK) {
@@ -306,7 +303,7 @@ implementation {
       test_connection_t *record = testConnection(fd);
       uint8_t i;
       if (record == NULL) return;
-      // Parse and print each byte without treating it as a C string.
+      // Parse and print each byte
       for (i = 0; i < length; i++) {
          if (data[i] == 10) {
             if (record->echoNewlineSeen ||
@@ -371,9 +368,9 @@ implementation {
          record->echoPendingLength = 0;
       }
 
-      // Do not read more while the demo has paused this connection.
+      // Do not read more while the demo has paused this connection
       if (record->consumerPaused) return;
-      // read() frees receive space; this chunk remains app-owned until written.
+      // read() frees receive space, this chunk remains app-owned until written
       amount = call Transport.read(fd, record->echoPending,
                                    PROJECT4_ECHO_SERVER_READ_SIZE);
       if (amount == SOCKET_EOF) {
@@ -592,7 +589,7 @@ implementation {
       uint8_t sourcePort, uint8_t destinationPort,
       uint8_t kind, uint8_t field, uint16_t value, uint16_t occurrence) {
       bool dataKind = kind == TCP_TEST_DROP_ANY_DATA;
-      // Reject invalid rules before storing them for packet delivery.
+      // Reject invalid rules before storing them for packet delivery
       if (sourcePort == 0 || destinationPort == 0 || occurrence == 0 ||
           field > TCP_TEST_DROP_ACK ||
           (!dataKind && kind > TCP_CODE_PROBE)) {
@@ -679,7 +676,7 @@ implementation {
                                             uint8_t listenPort) {
       socket_addr_t local;
       socket_t fd;
-      // A listener binds only this node's address and an unused port.
+      // A listener binds only this node's address and an unused port
       if (address != TOS_NODE_ID || listenPort == 0 ||
           serverSocket != SOCKET_NONE) {
          dbg(PROJECT4_APP_CHANNEL,
@@ -687,7 +684,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID);
          return;
       }
-      // Allocate, bind, then listen before publishing the listener descriptor.
+
       fd = call Transport.socket();
       if (fd == SOCKET_NO_RESOURCES) {
          dbg(PROJECT4_APP_CHANNEL,
@@ -743,11 +740,11 @@ implementation {
       socketApiEmptyReadChecked = FALSE;
       socketApiEofChecked = FALSE;
 
-      // Empty accept must return at once while the listener stays active.
+      // Empty accept must return at once while the listener stays active
       result = call Transport.accept(serverSocket, &accepted);
       logSocketApiCheck("accept-would-block", result, SOCKET_WOULD_BLOCK);
 
-      // An invalid descriptor must fail before touching a receive buffer.
+      // An invalid descriptor must fail before touching a receive buffer
       readResult = call Transport.read(SOCKET_NONE, &probe, 1);
       logSocketApiCheck("read-invalid-descriptor", readResult,
                         SOCKET_ERR_INVALID_DESCRIPTOR);
@@ -764,7 +761,7 @@ implementation {
          logSocketApiCheck("release-bind-probe", result, SOCKET_OK);
       }
 
-      // Fill the table to prove exhaustion does not overwrite live entries.
+      // Fill the table to prove exhaustion does not overwrite live entries
       while (count < MAX_NUM_OF_SOCKETS) {
          fd = call Transport.socket();
          if (fd == SOCKET_NO_RESOURCES) break;
@@ -837,7 +834,7 @@ implementation {
           "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=ECHO_CONNECT\n",
           sim_time_string(), TOS_NODE_ID, fd, clientAddress, sourcePort,
           serverAddress, destinationPort);
-      // Stream tests wait for their separate start command.
+      // Stream tests wait for their separate start command
       if (!startImmediately) {
          dbg(PROJECT4_APP_CHANNEL,
              "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_CLIENT_PREPARED tag=%d\n",
@@ -880,7 +877,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID);
          return;
       }
-      // Locate only this node's client record by its explicitly bound port.
+      // Locate only this node's client record by its explicitly bound port
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *candidate = testConnection(fd);
          if (candidate != NULL && candidate->isClient &&
@@ -895,7 +892,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID, clientAddress, sourcePort);
          return;
       }
-      // Starting the stream releases the producer for this connection only.
+      // Starting the stream releases the producer for this connection only
       record->streamStarted = TRUE;
       dbg(PROJECT4_APP_CHANNEL,
           "t=%s node=%d fd=%d conn=%d:%d->%d:%d event=STREAM_START tag=%d established=%d\n",
@@ -916,7 +913,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID);
          return;
       }
-      // Find this client's state without changing other active connections.
+      // Find this client's state without changing other active connections
       for (fd = 0; fd < MAX_NUM_OF_SOCKETS; fd++) {
          test_connection_t *candidate = testConnection(fd);
          if (candidate != NULL && candidate->isClient &&
@@ -934,7 +931,7 @@ implementation {
              sim_time_string(), TOS_NODE_ID, clientAddress, sourcePort);
          return;
       }
-      // Save per-message offsets while keeping stream totals cumulative.
+      // Save per-message offsets while keeping stream totals cumulative
       record->messageStartAccepted = record->acceptedBytes;
       record->messageStartConsumed = record->consumedBytes;
       record->messageLength = messageLength;
